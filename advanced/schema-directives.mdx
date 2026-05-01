@@ -1,0 +1,260 @@
+---
+title: "Schema directives and directive wiring in GraphQL Java"
+description: "Apply cross-cutting concerns like auth, formatting, and validation to fields by implementing SchemaDirectiveWiring and registering it in RuntimeWiring."
+---
+
+Schema directives let you attach metadata to any element in a GraphQL schema — fields, types, arguments, enums, scalars — and then modify the runtime behaviour of those elements when the schema is built. This is the idiomatic way to implement cross-cutting concerns like authentication, input validation, result transformation, and rate limiting without polluting your business logic or data fetchers.
+
+## What are schema directives?
+
+A directive is declared in SDL with the `directive` keyword:
+
+```graphql
+directive @uppercase on FIELD_DEFINITION
+directive @auth(role: String!) on FIELD_DEFINITION | OBJECT
+directive @deprecated(reason: String = "No longer supported") on FIELD_DEFINITION | ENUM_VALUE
+```
+
+When the schema is built, GraphQL Java calls `SchemaDirectiveWiring` implementations you register, giving you a chance to wrap or replace the `DataFetcher` on any element that carries the directive.
+
+## Built-in directives
+
+`graphql.Directives` defines the standard directives that every schema includes automatically:
+
+| Directive | Purpose |
+|---|---|
+| `@deprecated(reason)` | Marks a field, argument, input field, or enum value as deprecated |
+| `@specifiedBy(url)` | Points a custom scalar to its specification URL |
+| `@skip(if: Boolean!)` | Execution-time: skip a field if `if` is true |
+| `@include(if: Boolean!)` | Execution-time: include a field only if `if` is true |
+
+`@skip` and `@include` are query directives evaluated during execution; they cannot be targeted by `SchemaDirectiveWiring`.
+
+## GraphQLDirective and GraphQLAppliedDirective
+
+GraphQL Java distinguishes between two concepts:
+
+- **`GraphQLDirective`** — the *definition* of the directive (its name, arguments, and allowed locations). Think of it as the schema-level type.
+- **`GraphQLAppliedDirective`** — an *instance* of a directive applied to a specific schema element. Think of it as the usage site.
+
+In `SchemaDirectiveWiringEnvironment`, use `getAppliedDirective()` (not the deprecated `getDirective()`):
+
+```java
+GraphQLAppliedDirective applied = environment.getAppliedDirective();
+String role = applied.getArgument("role").getValue(); // typed argument value
+```
+
+## SchemaDirectiveWiring interface
+
+`SchemaDirectiveWiring` has a callback for every kind of schema element. All methods have default no-op implementations that return `environment.getElement()`:
+
+```java
+public interface SchemaDirectiveWiring {
+    default GraphQLObjectType      onObject(SchemaDirectiveWiringEnvironment<GraphQLObjectType> env)            { return env.getElement(); }
+    default GraphQLFieldDefinition onField(SchemaDirectiveWiringEnvironment<GraphQLFieldDefinition> env)        { return env.getElement(); }
+    default GraphQLArgument        onArgument(SchemaDirectiveWiringEnvironment<GraphQLArgument> env)            { return env.getElement(); }
+    default GraphQLInterfaceType   onInterface(SchemaDirectiveWiringEnvironment<GraphQLInterfaceType> env)      { return env.getElement(); }
+    default GraphQLUnionType       onUnion(SchemaDirectiveWiringEnvironment<GraphQLUnionType> env)              { return env.getElement(); }
+    default GraphQLEnumType        onEnum(SchemaDirectiveWiringEnvironment<GraphQLEnumType> env)                { return env.getElement(); }
+    default GraphQLEnumValueDefinition onEnumValue(SchemaDirectiveWiringEnvironment<GraphQLEnumValueDefinition> env) { return env.getElement(); }
+    default GraphQLScalarType      onScalar(SchemaDirectiveWiringEnvironment<GraphQLScalarType> env)            { return env.getElement(); }
+    default GraphQLInputObjectType onInputObjectType(SchemaDirectiveWiringEnvironment<GraphQLInputObjectType> env)  { return env.getElement(); }
+    default GraphQLInputObjectField onInputObjectField(SchemaDirectiveWiringEnvironment<GraphQLInputObjectField> env) { return env.getElement(); }
+}
+```
+
+Override only the callbacks you need.
+
+## SchemaDirectiveWiringEnvironment
+
+The environment gives you everything you need to inspect and modify the element:
+
+| Method | Returns |
+|---|---|
+| `getElement()` | The schema element being wired |
+| `getAppliedDirective()` | The applied directive instance (the usage) |
+| `getAppliedDirectives()` | All applied directives on the element |
+| `getAppliedDirective(name)` | A specific applied directive by name |
+| `containsDirective(name)` | Whether the element has a named directive |
+| `getFieldDefinition()` | The field definition when in field context |
+| `getFieldsContainer()` | The parent object/interface type |
+| `getFieldDataFetcher()` | The current `DataFetcher` for this field |
+| `setFieldDataFetcher(df)` | Swap in a new `DataFetcher` (shortcut) |
+| `getCodeRegistry()` | The code registry builder for manual registration |
+
+## Registering directive wiring in RuntimeWiring
+
+<CodeGroup>
+
+```java Named directive wiring
+// Only called when an element has @uppercase
+RuntimeWiring runtimeWiring = RuntimeWiring.newRuntimeWiring()
+        .directive("uppercase", new UppercaseDirectiveWiring())
+        .build();
+```
+
+```java Catch-all directive wiring
+// Called for every element, regardless of directives
+RuntimeWiring runtimeWiring = RuntimeWiring.newRuntimeWiring()
+        .directiveWiring(new AuditDirectiveWiring())
+        .build();
+```
+
+</CodeGroup>
+
+The invocation order is:
+1. `directive(name, wiring)` — named registrations, called first
+2. `directiveWiring(wiring)` — catch-all registrations, called second
+3. `WiringFactory.providesSchemaDirectiveWiring(env)` — factory-based, called last
+
+## Complete example: @uppercase directive
+
+The following implements an `@uppercase` directive that wraps the existing `DataFetcher` on any field to return uppercased strings.
+
+<Steps>
+
+### Declare the directive in SDL
+
+```graphql
+directive @uppercase on FIELD_DEFINITION
+
+type Query {
+  greeting: String @uppercase
+  username: String
+}
+```
+
+### Implement SchemaDirectiveWiring
+
+```java
+import graphql.schema.DataFetcher;
+import graphql.schema.GraphQLFieldDefinition;
+import graphql.schema.idl.SchemaDirectiveWiring;
+import graphql.schema.idl.SchemaDirectiveWiringEnvironment;
+
+public class UppercaseDirectiveWiring implements SchemaDirectiveWiring {
+
+    @Override
+    public GraphQLFieldDefinition onField(
+            SchemaDirectiveWiringEnvironment<GraphQLFieldDefinition> environment) {
+
+        // Grab the data fetcher that is already registered for this field
+        DataFetcher<?> originalFetcher = environment.getFieldDataFetcher();
+
+        // Wrap it so the result is uppercased
+        DataFetcher<?> wrappedFetcher = fetchingEnv -> {
+            Object value = originalFetcher.get(fetchingEnv);
+            if (value instanceof String) {
+                return ((String) value).toUpperCase();
+            }
+            return value;
+        };
+
+        // Replace the data fetcher via the environment shortcut
+        return environment.setFieldDataFetcher(wrappedFetcher);
+    }
+}
+```
+
+### Register in RuntimeWiring
+
+```java
+import graphql.schema.idl.RuntimeWiring;
+import graphql.schema.idl.SchemaGenerator;
+import graphql.schema.idl.SchemaParser;
+import graphql.schema.idl.TypeDefinitionRegistry;
+import graphql.GraphQL;
+import graphql.schema.GraphQLSchema;
+
+String sdl = loadSdl(); // reads the SDL string with directive declaration
+
+TypeDefinitionRegistry typeRegistry = new SchemaParser().parse(sdl);
+
+RuntimeWiring runtimeWiring = RuntimeWiring.newRuntimeWiring()
+        .directive("uppercase", new UppercaseDirectiveWiring())
+        .type("Query", builder -> builder
+                .dataFetcher("greeting", env -> "hello, world")
+                .dataFetcher("username", env -> "alice"))
+        .build();
+
+GraphQLSchema schema = new SchemaGenerator()
+        .makeExecutableSchema(typeRegistry, runtimeWiring);
+
+GraphQL graphQL = GraphQL.newGraphQL(schema).build();
+```
+
+### Query the directive
+
+```graphql
+query {
+  greeting   # returns "HELLO, WORLD"
+  username   # returns "alice" (no @uppercase)
+}
+```
+
+</Steps>
+
+## Example: @auth directive for role-based access control
+
+A more realistic example reads an argument from the applied directive and checks the caller's role:
+
+```java
+import graphql.GraphQLContext;
+import graphql.schema.DataFetcher;
+import graphql.schema.GraphQLAppliedDirective;
+import graphql.schema.GraphQLFieldDefinition;
+import graphql.schema.idl.SchemaDirectiveWiring;
+import graphql.schema.idl.SchemaDirectiveWiringEnvironment;
+
+public class AuthDirectiveWiring implements SchemaDirectiveWiring {
+
+    @Override
+    public GraphQLFieldDefinition onField(
+            SchemaDirectiveWiringEnvironment<GraphQLFieldDefinition> environment) {
+
+        GraphQLAppliedDirective authDirective = environment.getAppliedDirective("auth");
+        if (authDirective == null) {
+            return environment.getElement();
+        }
+
+        String requiredRole = (String) authDirective.getArgument("role").getValue();
+        DataFetcher<?> original = environment.getFieldDataFetcher();
+
+        DataFetcher<?> authChecked = env -> {
+            GraphQLContext ctx = env.getGraphQlContext();
+            String userRole = ctx.get("userRole");
+            if (!requiredRole.equals(userRole)) {
+                throw new RuntimeException("Access denied: requires role " + requiredRole);
+            }
+            return original.get(env);
+        };
+
+        return environment.setFieldDataFetcher(authChecked);
+    }
+}
+```
+
+Register it with `directive("auth", new AuthDirectiveWiring())` and declare it in SDL:
+
+```graphql
+directive @auth(role: String!) on FIELD_DEFINITION | OBJECT
+
+type Query {
+  adminStats: Stats @auth(role: "ADMIN")
+  publicFeed: [Post!]!
+}
+```
+
+<Accordion title="Callback ordering within a type">
+For a field decorated with `@auth` on an object that is itself decorated with `@auth`, the callbacks fire in this order:
+
+1. `onArgument` — for each argument on the field
+2. `onField` — for the field itself
+3. `onObject` — for the containing type
+
+This bottom-up ordering means field-level wiring runs before type-level wiring.
+</Accordion>
+
+<Tip>
+Directive wiring modifies the schema at build time, not at request time, so the overhead is paid once when the `GraphQLSchema` is constructed. There is no per-request cost for the directive wiring itself — only for any `DataFetcher` wrapping you introduce.
+</Tip>

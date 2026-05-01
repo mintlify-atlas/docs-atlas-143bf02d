@@ -1,0 +1,271 @@
+---
+title: "Relay-style cursor pagination with GraphQL Java connections"
+description: "Implement cursor-based pagination following the Relay Connection spec using GraphQL Java's Relay class, SimpleListConnection, and Connection interfaces."
+---
+
+Offset-based pagination breaks when items are inserted or deleted between page requests. Cursor-based pagination, standardised by the [Relay Connection spec](https://relay.dev/graphql/connections.htm), solves this by anchoring each page to an opaque cursor that identifies the last-seen item. GraphQL Java ships with a complete set of interfaces, default implementations, and helpers to make implementing the spec straightforward.
+
+## Core interfaces
+
+### Connection\<T\>
+
+A `Connection` is the top-level return type for a paginated field. It holds the page's edges and pagination metadata:
+
+```java
+public interface Connection<T> {
+    @Nullable List<Edge<T>> getEdges();
+    PageInfo getPageInfo();
+}
+```
+
+### Edge\<T\>
+
+An `Edge` pairs a node of data with its cursor:
+
+```java
+public interface Edge<T> {
+    @Nullable T getNode();
+    ConnectionCursor getCursor();
+}
+```
+
+### PageInfo
+
+`PageInfo` communicates whether adjacent pages exist and where this page begins and ends:
+
+```java
+public interface PageInfo {
+    @Nullable ConnectionCursor getStartCursor();
+    @Nullable ConnectionCursor getEndCursor();
+    boolean isHasPreviousPage();
+    boolean isHasNextPage();
+}
+```
+
+## Default implementations
+
+GraphQL Java provides ready-to-use implementations for each interface:
+
+| Interface | Default implementation |
+|---|---|
+| `Connection<T>` | `DefaultConnection<T>(List<Edge<T>> edges, PageInfo pageInfo)` |
+| `Edge<T>` | `DefaultEdge<T>(@Nullable T node, ConnectionCursor cursor)` |
+| `PageInfo` | `DefaultPageInfo(@Nullable ConnectionCursor start, @Nullable ConnectionCursor end, boolean hasPrev, boolean hasNext)` |
+| `ConnectionCursor` | `DefaultConnectionCursor(String value)` |
+
+## SimpleListConnection — paginating in-memory lists
+
+`SimpleListConnection<T>` implements both `TrivialDataFetcher<Connection<T>>` and the full Relay slice/offset logic. Give it your complete list and it handles `first`, `last`, `before`, and `after` arguments automatically.
+
+```java
+import graphql.relay.SimpleListConnection;
+import graphql.schema.DataFetcher;
+
+// All items — fetched once, paginated in-memory
+List<Product> allProducts = productRepository.findAll();
+
+DataFetcher<Connection<Product>> productsFetcher =
+        new SimpleListConnection<>(allProducts);
+```
+
+`SimpleListConnection` generates base64-encoded cursors internally using the prefix `simple-cursor`. Use the constructor overload if you need a different prefix:
+
+```java
+new SimpleListConnection<>(allProducts, "product-cursor");
+```
+
+<Warning>
+`SimpleListConnection` loads the entire dataset into memory. It is suitable for small, stable collections. For large datasets, implement your own data fetcher that queries only the requested slice from the database.
+</Warning>
+
+## The Relay helper class
+
+The `Relay` class builds the GraphQL type objects you need to define a connection schema programmatically. The key methods are:
+
+| Method | What it builds |
+|---|---|
+| `nodeInterface(TypeResolver)` | The `Node` interface with an `id: ID!` field |
+| `nodeField(nodeInterface, dataFetcher)` | The root `node(id: ID!): Node` field |
+| `edgeType(name, nodeType, nodeInterface, extraFields)` | A `<Name>Edge` object type |
+| `connectionType(name, edgeType, extraFields)` | A `<Name>Connection` object type |
+| `getConnectionFieldArguments()` | `before`, `after`, `first`, `last` arguments |
+| `toGlobalId(type, id)` | Base64-encode a global node ID |
+| `fromGlobalId(globalId)` | Decode a global node ID to `{type, id}` |
+
+## Complete example
+
+The following builds a paginated `productsConnection` field using schema-first SDL and `SimpleListConnection`.
+
+<Steps>
+
+### Define the schema
+
+```graphql
+type Query {
+  productsConnection(
+    first: Int
+    after: String
+    last: Int
+    before: String
+  ): ProductConnection
+}
+
+type ProductConnection {
+  edges: [ProductEdge]
+  pageInfo: PageInfo!
+}
+
+type ProductEdge {
+  node: Product
+  cursor: String!
+}
+
+type PageInfo {
+  hasNextPage: Boolean!
+  hasPreviousPage: Boolean!
+  startCursor: String
+  endCursor: String
+}
+
+type Product {
+  id: ID!
+  name: String!
+  price: Float!
+}
+```
+
+### Create the data model
+
+```java
+public class Product {
+    private final String id;
+    private final String name;
+    private final double price;
+
+    public Product(String id, String name, double price) {
+        this.id = id;
+        this.name = name;
+        this.price = price;
+    }
+
+    public String getId()    { return id; }
+    public String getName()  { return name; }
+    public double getPrice() { return price; }
+}
+```
+
+### Wire the connection data fetcher
+
+```java
+import graphql.relay.Connection;
+import graphql.relay.SimpleListConnection;
+import graphql.schema.DataFetcher;
+import graphql.schema.DataFetchingEnvironment;
+import graphql.schema.idl.RuntimeWiring;
+
+import java.util.List;
+
+List<Product> catalog = List.of(
+        new Product("1", "Widget",   9.99),
+        new Product("2", "Gadget",  24.99),
+        new Product("3", "Doohickey", 4.99),
+        new Product("4", "Thingamajig", 14.99),
+        new Product("5", "Whatchamacallit", 49.99)
+);
+
+DataFetcher<Connection<Product>> connectionFetcher = (DataFetchingEnvironment env) ->
+        new SimpleListConnection<>(catalog).get(env);
+
+RuntimeWiring runtimeWiring = RuntimeWiring.newRuntimeWiring()
+        .type("Query", builder ->
+                builder.dataFetcher("productsConnection", connectionFetcher))
+        .build();
+```
+
+### Query the connection
+
+```graphql
+query FirstTwoProducts {
+  productsConnection(first: 2) {
+    edges {
+      cursor
+      node {
+        id
+        name
+        price
+      }
+    }
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+  }
+}
+```
+
+Fetch the next page by passing the `endCursor` as `after`:
+
+```graphql
+query NextPage {
+  productsConnection(first: 2, after: "c2ltcGxlLWN1cnNvcjE=") {
+    edges {
+      node { id name }
+    }
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+  }
+}
+```
+
+</Steps>
+
+## Building a programmatic connection schema
+
+If you are constructing the schema in code rather than with SDL, use the `Relay` helper:
+
+```java
+import graphql.relay.Relay;
+import graphql.schema.GraphQLObjectType;
+import graphql.schema.GraphQLFieldDefinition;
+
+Relay relay = new Relay();
+
+// The node item type
+GraphQLObjectType productType = GraphQLObjectType.newObject()
+        .name("Product")
+        .field(f -> f.name("id").type(GraphQLNonNull.nonNull(Scalars.GraphQLID)))
+        .field(f -> f.name("name").type(Scalars.GraphQLString))
+        .build();
+
+GraphQLObjectType edgeType = relay.edgeType("Product", productType, null, List.of());
+GraphQLObjectType connectionType = relay.connectionType("Product", edgeType, List.of());
+
+// Add the connection field with standard pagination arguments
+GraphQLFieldDefinition productsField = GraphQLFieldDefinition.newFieldDefinition()
+        .name("productsConnection")
+        .type(connectionType)
+        .arguments(relay.getConnectionFieldArguments())
+        .dataFetcher(connectionFetcher)
+        .build();
+```
+
+<Accordion title="Cursor encoding details">
+`SimpleListConnection` encodes cursors as `base64(prefix + index)`. For example, with the default prefix `simple-cursor`, the cursor for index 1 is `base64("simple-cursor1")` = `c2ltcGxlLWN1cnNvcjE=`.
+
+The `Relay` class uses URL-safe base64 (no padding) for global node IDs: `base64url("TypeName:id")`.
+</Accordion>
+
+<Accordion title="Backward pagination with last and before">
+`SimpleListConnection` supports `last` and `before` for backward pagination. Pass the `startCursor` from the current page as `before` to fetch the preceding page:
+
+```graphql
+query PreviousPage {
+  productsConnection(last: 2, before: "c2ltcGxlLWN1cnNvcjI=") {
+    edges { node { name } }
+    pageInfo { hasPreviousPage startCursor }
+  }
+}
+```
+</Accordion>

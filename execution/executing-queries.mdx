@@ -1,0 +1,300 @@
+---
+title: "Executing GraphQL queries and mutations in Java apps"
+description: "Build a GraphQL instance, construct ExecutionInput with variables and context, run queries synchronously or asynchronously, and handle results and errors."
+keywords: ["graphql-java", "execute", "ExecutionInput", "ExecutionResult", "GraphQLContext", "executeAsync", "CompletableFuture"]
+---
+
+Every GraphQL operation in graphql-java starts with a `GraphQL` instance that holds the schema and execution configuration. You build one once (or per request, which is also cheap), construct an `ExecutionInput` that describes exactly what to run, then call either `execute` for a blocking result or `executeAsync` for a non-blocking `CompletableFuture`. The `ExecutionResult` you get back carries the data, any field-level errors, and an optional extensions map.
+
+## Building the GraphQL instance
+
+`GraphQL.newGraphQL(schema)` returns a builder. The minimal usage needs only a schema:
+
+```java
+GraphQLSchema schema = buildYourSchema(); // see the Schema section
+
+GraphQL graphQL = GraphQL.newGraphQL(schema).build();
+```
+
+The builder also accepts custom execution strategies, instrumentation, an execution-id provider, and a pre-parsed document cache—all covered in their own sections.
+
+## Constructing execution input
+
+`ExecutionInput` carries everything the engine needs for one operation.
+
+```java
+ExecutionInput executionInput = ExecutionInput.newExecutionInput()
+        .query("""
+                query HeroName($episode: Episode) {
+                    hero(episode: $episode) {
+                        name
+                    }
+                }
+                """)
+        .operationName("HeroName")
+        .variables(Map.of("episode", "JEDI"))
+        .locale(Locale.ENGLISH)
+        .graphQLContext(ctx -> ctx
+                .put("currentUser", authenticatedUser)
+                .put("requestId", requestId))
+        .build();
+```
+
+`ExecutionInput.Builder` key methods:
+
+| Method | Purpose |
+|--------|---------|
+| `query(String)` | The GraphQL document text |
+| `operationName(String)` | Name of the operation to run when the document has multiple |
+| `variables(Map<String, Object>)` | Raw variable map |
+| `graphQLContext(Consumer<GraphQLContext.Builder>)` | Populate the shared context |
+| `locale(Locale)` | Locale forwarded to scalars and data fetchers |
+| `executionId(ExecutionId)` | Override the auto-generated execution id |
+| `root(Object)` | Root object passed as the source to top-level data fetchers |
+
+## Running a query synchronously
+
+`graphQL.execute(ExecutionInput)` blocks until the result is ready. It is a convenience wrapper around `executeAsync().join()`.
+
+```java
+ExecutionResult result = graphQL.execute(executionInput);
+
+Map<String, Object> data = result.getData();
+List<GraphQLError> errors = result.getErrors();
+```
+
+You can also pass a raw query string for simple cases:
+
+```java
+ExecutionResult result = graphQL.execute("{ hero { name } }");
+```
+
+Or use the lambda shorthand:
+
+```java
+ExecutionResult result = graphQL.execute(input ->
+        input.query("{ hero { name } }").variables(Map.of()));
+```
+
+## Running a query asynchronously
+
+`graphQL.executeAsync(ExecutionInput)` returns a `CompletableFuture<ExecutionResult>`. Data fetchers that return `CompletableFuture` values are resolved concurrently, so in most applications this is the right entry point.
+
+<Tabs>
+  <Tab title="CompletableFuture">
+    ```java
+    CompletableFuture<ExecutionResult> future = graphQL.executeAsync(executionInput);
+
+    future.thenAccept(result -> {
+        Map<String, Object> data = result.getData();
+        result.getErrors().forEach(e -> log.warn("GraphQL error: {}", e.getMessage()));
+    });
+    ```
+  </Tab>
+  <Tab title="Lambda shorthand">
+    ```java
+    CompletableFuture<ExecutionResult> future = graphQL.executeAsync(input ->
+            input.query("{ hero { name } }")
+                 .graphQLContext(ctx -> ctx.put("userId", userId)));
+    ```
+  </Tab>
+</Tabs>
+
+## Working with ExecutionResult
+
+`ExecutionResult` has three relevant getters:
+
+```java
+ExecutionResult result = graphQL.execute(executionInput);
+
+// The response data — null if a top-level error prevented execution
+Map<String, Object> data = result.getData();
+
+// Field-level errors (partial results are still possible when data != null)
+List<GraphQLError> errors = result.getErrors();
+
+// Optional extensions map (null when no extensions are present)
+Map<Object, Object> extensions = result.getExtensions();
+
+// Distinguish "data not present" from "data is null"
+boolean dataPresent = result.isDataPresent();
+```
+
+To produce a JSON-serializable map following the GraphQL spec response format:
+
+```java
+Map<String, Object> specMap = result.toSpecification();
+// serialize specMap with Jackson, Gson, etc.
+```
+
+<Note>
+`getData()` returns `null` either because a non-nullable top-level field failed or because execution was aborted before any field resolved. Use `isDataPresent()` to distinguish these cases from a legitimately null data entry.
+</Note>
+
+## GraphQLContext for request-scoped data
+
+`GraphQLContext` is a thread-safe key/value store that travels with the execution. It is accessible from every `DataFetchingEnvironment` via `env.getGraphQlContext()`.
+
+```java
+// Populate at request time
+ExecutionInput executionInput = ExecutionInput.newExecutionInput()
+        .query(query)
+        .graphQLContext(ctx -> ctx
+                .put("currentUser", user)
+                .put("dataSource", dataSource))
+        .build();
+
+// Read inside a data fetcher
+DataFetcher<String> fetcher = env -> {
+    User user = env.getGraphQlContext().get("currentUser");
+    return user.getDisplayName();
+};
+```
+
+You can also build a `GraphQLContext` independently and share it across executions:
+
+```java
+GraphQLContext sharedCtx = GraphQLContext.of(Map.of("featureFlags", flags));
+```
+
+<Tip>
+Use typed keys (e.g., `Class<?>` or a dedicated key object) rather than plain strings to avoid key collisions between libraries and application code.
+</Tip>
+
+## ExecutionId and ExecutionIdProvider
+
+Every execution gets an `ExecutionId` that uniquely identifies it. By default the engine generates a UUID. You can supply your own by setting an `ExecutionIdProvider` on the builder or by placing a pre-built `ExecutionId` directly on the `ExecutionInput`.
+
+```java
+// Custom provider — correlates to an upstream trace id
+GraphQL graphQL = GraphQL.newGraphQL(schema)
+        .executionIdProvider((query, operationName, context) ->
+                ExecutionId.from(MDC.get("traceId")))
+        .build();
+```
+
+```java
+// Or per-execution
+ExecutionInput executionInput = ExecutionInput.newExecutionInput()
+        .query(query)
+        .executionId(ExecutionId.from(request.getHeader("X-Request-Id")))
+        .build();
+```
+
+The `ExecutionId` is available during execution via `DataFetchingEnvironment.getExecutionId()`.
+
+## Cooperative cancellation with AbortExecutionException
+
+The engine checks for cancellation at field-resolution boundaries. You can cancel an in-flight execution by calling `executionInput.cancel()`, which sets an internal flag the engine polls.
+
+```java
+ExecutionInput executionInput = ExecutionInput.newExecutionInput()
+        .query(expensiveQuery)
+        .build();
+
+CompletableFuture<ExecutionResult> future = graphQL.executeAsync(executionInput);
+
+// Cancel from another thread if the client disconnects
+requestContext.onClientDisconnect(() -> executionInput.cancel());
+```
+
+You can also throw `AbortExecutionException` from instrumentation or custom code to stop execution and return a specific error:
+
+```java
+throw new AbortExecutionException("Query rate limit exceeded");
+```
+
+The engine catches this exception and converts it to an `ExecutionResult` with the abort error.
+
+<Warning>
+Cancellation is cooperative. Code already running in a data fetcher will continue until it completes naturally. The engine only stops dispatching new field resolutions after seeing the cancellation flag.
+</Warning>
+
+## Complete examples
+
+### Query with variables
+
+```java
+GraphQL graphQL = GraphQL.newGraphQL(schema).build();
+
+String query = """
+        query GetUser($id: ID!) {
+            user(id: $id) {
+                id
+                name
+                email
+            }
+        }
+        """;
+
+ExecutionInput executionInput = ExecutionInput.newExecutionInput()
+        .query(query)
+        .operationName("GetUser")
+        .variables(Map.of("id", "42"))
+        .build();
+
+ExecutionResult result = graphQL.execute(executionInput);
+
+if (result.getErrors().isEmpty()) {
+    Map<String, Object> data = result.getData();
+    // data = { "user": { "id": "42", "name": "...", "email": "..." } }
+} else {
+    result.getErrors().forEach(e -> System.err.println(e.getMessage()));
+}
+```
+
+### Mutation
+
+```java
+String mutation = """
+        mutation CreatePost($title: String!, $body: String!) {
+            createPost(title: $title, body: $body) {
+                id
+                title
+            }
+        }
+        """;
+
+ExecutionInput executionInput = ExecutionInput.newExecutionInput()
+        .query(mutation)
+        .operationName("CreatePost")
+        .variables(Map.of("title", "Hello", "body", "World"))
+        .graphQLContext(ctx -> ctx.put("currentUser", authenticatedUser))
+        .build();
+
+ExecutionResult result = graphQL.execute(executionInput);
+```
+
+### Introspection
+
+```java
+ExecutionResult result = graphQL.execute(IntrospectionQuery.INTROSPECTION_QUERY);
+Map<String, Object> schema = result.getData();
+```
+
+### Async with error handling
+
+```java
+graphQL.executeAsync(executionInput)
+        .thenApply(result -> {
+            if (!result.getErrors().isEmpty()) {
+                // Partial result — data may still be present alongside errors
+                log.warn("{} field errors returned", result.getErrors().size());
+            }
+            return result.toSpecification();
+        })
+        .exceptionally(throwable -> {
+            // Only truly unexpected runtime exceptions reach here
+            log.error("Execution failed", throwable);
+            return Map.of("errors", List.of(Map.of("message", throwable.getMessage())));
+        });
+```
+
+## Error handling and partial results
+
+graphql-java distinguishes between two error categories:
+
+- **Field errors** — a data fetcher threw or returned `null` for a non-nullable field. The engine records these in `result.getErrors()` and continues resolving other fields. `result.getData()` is still present (possibly with `null` subtrees).
+- **Execution errors** — parse failures, validation failures, or an `AbortExecutionException`. These result in `isDataPresent() == false`.
+
+Both categories are surfaced in `getErrors()`, but you can check `isDataPresent()` to distinguish them. Each `GraphQLError` carries a `getLocations()` list and a `getPath()` pointing to the failing field.

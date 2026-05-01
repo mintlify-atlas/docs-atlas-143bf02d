@@ -1,0 +1,53 @@
+---
+title: "GraphQL Java: what it is and how it works"
+description: "GraphQL Java is a spec-compliant GraphQL engine for the JVM. Covers capabilities, Java version requirements, the ecosystem, and where to go next."
+---
+
+GraphQL Java is the reference implementation of the [GraphQL specification](https://spec.graphql.org/) for the JVM. It handles every phase of GraphQL execution — parsing queries, validating them against your schema, resolving fields through data fetchers, and serializing results — so you can focus on building your API rather than the plumbing underneath it.
+
+## What GraphQL Java provides
+
+GraphQL Java covers the full lifecycle of a GraphQL request:
+
+- **Schema definition** — define your schema using the GraphQL Schema Definition Language (SDL) or build it programmatically with Java builder APIs
+- **Query parsing and validation** — queries are parsed into an AST and validated against your schema before execution begins
+- **Data fetching** — connect fields to data sources via `DataFetcher` implementations; synchronous and `CompletableFuture`-returning fetchers are both supported
+- **Async execution** — queries execute fields concurrently by default using `AsyncExecutionStrategy`
+- **Subscriptions** — stream real-time data to clients using reactive `Publisher`-based subscriptions
+- **Instrumentation** — hook into every stage of execution for tracing, metrics, and custom behavior
+
+## Spec compliance
+
+GraphQL Java tracks the [GraphQL specification](https://spec.graphql.org/). It supports the full set of GraphQL types (scalars, objects, interfaces, unions, enums, input objects, and lists), directives, fragments, variables, and introspection as defined by the spec.
+
+## Java version requirement
+
+GraphQL Java requires **Java 11 or later**. The library is compiled with `--release 11` and tested against Java 11, 17, 21, and 25.
+
+## The graphql-java ecosystem
+
+The core `graphql-java` library handles schema building and execution. Related libraries extend it for common use cases:
+
+| Library | Purpose |
+|---|---|
+| [java-dataloader](https://github.com/graphql-java/java-dataloader) | Batch and cache data loads to eliminate N+1 queries (included as a direct dependency) |
+| [graphql-java-spring](https://github.com/graphql-java/graphql-java-spring) | Spring Boot integration with HTTP and WebSocket transports |
+| [graphql-java-extended-scalars](https://github.com/graphql-java/graphql-java-extended-scalars) | Additional scalar types: `Long`, `BigDecimal`, `Date`, `UUID`, and more |
+| [graphql-java-extended-validation](https://github.com/graphql-java/graphql-java-extended-validation) | Directive-based input validation |
+
+## Where to go next
+
+<CardGroup cols={2}>
+  <Card title="Get started" icon="rocket" href="/getting-started">
+    Build and execute your first GraphQL query with a complete working example.
+  </Card>
+  <Card title="Installation" icon="download" href="/installation">
+    Add GraphQL Java to your Maven or Gradle build.
+  </Card>
+  <Card title="Schema definition" icon="sitemap" href="/schema/schema-definition">
+    Learn how the GraphQL schema defines the types and operations your API exposes.
+  </Card>
+  <Card title="Data fetchers" icon="database" href="/data-fetching/data-fetchers">
+    Connect schema fields to real data sources using the `DataFetcher` API.
+  </Card>
+</CardGroup>

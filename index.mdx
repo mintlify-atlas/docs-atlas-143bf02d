@@ -1,133 +1,92 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
-icon: 'star'
+title: "GraphQL Java: JVM GraphQL Implementation"
+description: "GraphQL Java is a complete GraphQL specification implementation for the JVM. Build type-safe GraphQL APIs in Java with schema-first or code-first workflows."
 ---
 
-## Setting up
+GraphQL Java is the most widely used GraphQL implementation for the JVM. It provides everything you need to build production-grade GraphQL APIs in Java — from schema definition and parsing to query validation and async execution. Whether you prefer defining your schema using the GraphQL SDL or building it programmatically in code, GraphQL Java supports both approaches.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Get Started" icon="rocket" href="/getting-started">
+    Build and execute your first GraphQL query in minutes with a step-by-step guide.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Installation" icon="download" href="/installation">
+    Add GraphQL Java to your Maven or Gradle project with the latest dependency coordinates.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Schema Definition" icon="sitemap" href="/schema/schema-definition">
+    Learn how the GraphQL schema is the foundation for all queries and mutations.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Data Fetchers" icon="database" href="/data-fetching/data-fetchers">
+    Connect your GraphQL fields to real data sources using the DataFetcher API.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## What you can build
 
-Everything you need to create world-class documentation.
+GraphQL Java gives you full control over how your GraphQL service works — from schema construction to execution behavior.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={2}>
+  <Card title="SDL-first schemas" icon="file-code" href="/schema/sdl-first">
+    Define your schema in `.graphqls` files and wire in data fetchers at runtime.
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="Code-first schemas" icon="code" href="/schema/code-first">
+    Build schemas programmatically using fluent Java builder APIs.
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="Async execution" icon="bolt" href="/data-fetching/async-data-fetching">
+    Fetch data concurrently with CompletableFuture-based data fetchers.
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
+  <Card title="DataLoader batching" icon="layer-group" href="/data-fetching/batching-with-dataloader">
+    Eliminate N+1 queries by batching and caching data loads.
   </Card>
-</Columns>
+  <Card title="Subscriptions" icon="rss" href="/execution/subscriptions">
+    Stream real-time data to clients using reactive GraphQL subscriptions.
+  </Card>
+  <Card title="Instrumentation" icon="chart-line" href="/advanced/instrumentation">
+    Add tracing, metrics, and observability hooks to every query execution.
+  </Card>
+</CardGroup>
 
-## Make your content agent ready
+## Quick example
 
-Make your docs work for humans and AI agents alike.
+Here's the minimal code to execute a GraphQL query with GraphQL Java:
 
-<Columns cols={2}>
-  <Card
-    title="Prompt component"
-    icon="robot"
-    href="/agent-ready/prompt"
-  >
-    Embed shareable AI prompts readers can copy or open in Cursor.
-  </Card>
-  <Card
-    title="Visibility"
-    icon="eye"
-    href="/agent-ready/visibility"
-  >
-    Show different content to humans and agents reading your docs.
-  </Card>
-  <Card
-    title="Contextual menu"
-    icon="bolt"
-    href="/agent-ready/contextual"
-  >
-    Give readers one-click access to Claude, ChatGPT, Cursor, and more.
-  </Card>
-  <Card
-    title="AI coding tools"
-    icon="wand-magic-sparkles"
-    href="/ai-tools/claude-code"
-  >
-    Set up Claude Code, Cursor, or Windsurf with Mintlify's skill.
-  </Card>
-</Columns>
+```java HelloWorld.java
+import graphql.GraphQL;
+import graphql.schema.GraphQLSchema;
+import graphql.schema.StaticDataFetcher;
+import graphql.schema.idl.RuntimeWiring;
+import graphql.schema.idl.SchemaGenerator;
+import graphql.schema.idl.SchemaParser;
+import graphql.schema.idl.TypeDefinitionRegistry;
 
-## Need inspiration?
+String schema = "type Query { hello: String }";
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+SchemaParser schemaParser = new SchemaParser();
+TypeDefinitionRegistry typeDefinitionRegistry = schemaParser.parse(schema);
+
+RuntimeWiring runtimeWiring = RuntimeWiring.newRuntimeWiring()
+    .type("Query", builder -> builder.dataFetcher("hello", new StaticDataFetcher("world")))
+    .build();
+
+SchemaGenerator schemaGenerator = new SchemaGenerator();
+GraphQLSchema graphQLSchema = schemaGenerator.makeExecutableSchema(typeDefinitionRegistry, runtimeWiring);
+
+GraphQL build = GraphQL.newGraphQL(graphQLSchema).build();
+ExecutionResult executionResult = build.execute("{hello}");
+
+System.out.println(executionResult.getData().toString()); // {hello=world}
+```
+
+<Steps>
+  <Step title="Add the dependency">
+    Add `com.graphql-java:graphql-java` to your Maven or Gradle build file. See the [installation guide](/installation) for coordinates.
+  </Step>
+  <Step title="Define your schema">
+    Write a GraphQL schema in SDL format or build it programmatically. See [Schema Definition](/schema/schema-definition).
+  </Step>
+  <Step title="Wire in data fetchers">
+    Connect each field to a data source using `RuntimeWiring` and `DataFetcher`. See [Data Fetchers](/data-fetching/data-fetchers).
+  </Step>
+  <Step title="Execute queries">
+    Create a `GraphQL` instance and call `execute()` with an `ExecutionInput`. See [Executing Queries](/execution/executing-queries).
+  </Step>
+</Steps>

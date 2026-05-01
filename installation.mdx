@@ -1,0 +1,126 @@
+---
+title: "Install GraphQL Java in Maven and Gradle"
+description: "Add GraphQL Java to your Java 11+ project. Covers Maven and Gradle dependency coordinates, transitive dependencies, and the shadow jar's bundled libraries."
+---
+
+GraphQL Java is published to Maven Central under the group ID `com.graphql-java`. Add a single dependency to your build file and the library is ready to use.
+
+<Note>
+  GraphQL Java requires **Java 11 or later**. The artifact is compiled with `--release 11` for broad compatibility and is tested on Java 11, 17, 21, and 25.
+</Note>
+
+## Dependency coordinates
+
+Replace `LATEST_VERSION` with the version you want to use. Check [Maven Central](https://central.sonatype.com/artifact/com.graphql-java/graphql-java) for the current release.
+
+<CodeGroup>
+
+```xml Maven
+<dependency>
+    <groupId>com.graphql-java</groupId>
+    <artifactId>graphql-java</artifactId>
+    <version>LATEST_VERSION</version>
+</dependency>
+```
+
+```groovy Gradle (Groovy DSL)
+dependencies {
+    implementation 'com.graphql-java:graphql-java:LATEST_VERSION'
+}
+```
+
+```kotlin Gradle (Kotlin DSL)
+dependencies {
+    implementation("com.graphql-java:graphql-java:LATEST_VERSION")
+}
+```
+
+</CodeGroup>
+
+## Transitive dependencies
+
+GraphQL Java declares three direct API dependencies that are automatically resolved by Maven and Gradle:
+
+| Dependency | Version | Purpose |
+|---|---|---|
+| `com.graphql-java:java-dataloader` | 6.0.0 | Batching and caching for DataLoaders; eliminates N+1 queries |
+| `org.reactivestreams:reactive-streams` | 1.0.3 | `Publisher` type used for GraphQL subscriptions |
+| `org.jspecify:jspecify` | 1.0.0 | Null-safety annotations (`@NullMarked`, `@Nullable`) on the public API |
+
+You do not need to declare these separately unless you want to pin a specific version.
+
+## Bundled (shaded) libraries
+
+The published `graphql-java` jar is a shadow jar. Two libraries are repackaged inside it under the `graphql.*` namespace so they do not conflict with versions your application already depends on:
+
+- **Guava** (`com.google.guava:guava`) — relocated to `graphql.com.google.common`
+- **ANTLR 4 runtime** (`org.antlr:antlr4-runtime`) — relocated to `graphql.org.antlr.v4.runtime`
+
+Because these are shaded into the jar, Gradle and Maven **do not** transitively pull them in as separate dependencies. If you already use Guava or ANTLR in your project, your versions and GraphQL Java's copies coexist independently.
+
+<Warning>
+  Do not exclude `guava` or `antlr4-runtime` from the `graphql-java` dependency. The relocations are applied at the bytecode level inside the jar itself — the original package names are not present at runtime.
+</Warning>
+
+## Snapshot versions
+
+Development snapshot builds are available from the Sonatype OSS Snapshots repository. Add the repository before declaring the dependency:
+
+<CodeGroup>
+
+```xml Maven (snapshots)
+<repositories>
+  <repository>
+    <id>oss-snapshots</id>
+    <url>https://oss.sonatype.org/content/repositories/snapshots</url>
+    <snapshots><enabled>true</enabled></snapshots>
+  </repository>
+</repositories>
+
+<dependency>
+    <groupId>com.graphql-java</groupId>
+    <artifactId>graphql-java</artifactId>
+    <version>LATEST_VERSION-SNAPSHOT</version>
+</dependency>
+```
+
+```groovy Gradle (Groovy DSL, snapshots)
+repositories {
+    maven {
+        url 'https://oss.sonatype.org/content/repositories/snapshots'
+    }
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'com.graphql-java:graphql-java:LATEST_VERSION-SNAPSHOT'
+}
+```
+
+</CodeGroup>
+
+## Verify the installation
+
+After adding the dependency, confirm the library is on the classpath by running a minimal parse:
+
+```java
+import graphql.schema.idl.SchemaParser;
+import graphql.schema.idl.TypeDefinitionRegistry;
+
+TypeDefinitionRegistry registry = new SchemaParser().parse("type Query { ok: Boolean }");
+System.out.println("GraphQL Java is working: " + registry.types().containsKey("Query"));
+// GraphQL Java is working: true
+```
+
+If the class is not found, check that your build tool has downloaded dependencies (`mvn dependency:resolve` or `gradle dependencies`).
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Getting started" icon="rocket" href="/getting-started">
+    Build and run your first GraphQL query end to end.
+  </Card>
+  <Card title="Schema definition" icon="sitemap" href="/schema/schema-definition">
+    Learn how to define types, fields, and operations in your schema.
+  </Card>
+</CardGroup>

@@ -1,0 +1,106 @@
+{
+  "projectType": "sdk-library",
+  "projectName": "GraphQL Java",
+  "projectDescription": "A complete GraphQL specification implementation for the JVM, providing schema definition, query parsing, validation, and execution for building GraphQL APIs in Java.",
+  "theme": "luma",
+  "primaryColor": "#d7489b",
+  "lightColor": "#e47fb9",
+  "darkColor": null,
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Getting Started",
+            "pages": [
+              "introduction",
+              "getting-started",
+              "installation"
+            ]
+          },
+          {
+            "group": "Schema",
+            "pages": [
+              "schema/schema-definition",
+              "schema/code-first",
+              "schema/sdl-first",
+              "schema/scalars-and-enums"
+            ]
+          },
+          {
+            "group": "Data Fetching",
+            "pages": [
+              "data-fetching/data-fetchers",
+              "data-fetching/async-data-fetching",
+              "data-fetching/batching-with-dataloader"
+            ]
+          },
+          {
+            "group": "Execution",
+            "pages": [
+              "execution/executing-queries",
+              "execution/execution-strategies",
+              "execution/subscriptions",
+              "execution/defer-and-stream"
+            ]
+          },
+          {
+            "group": "Advanced Topics",
+            "pages": [
+              "advanced/instrumentation",
+              "advanced/query-complexity",
+              "advanced/persisted-queries",
+              "advanced/relay-pagination",
+              "advanced/schema-directives"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Full GraphQL specification compliance (queries, mutations, subscriptions)",
+    "SDL-first and code-first schema building via SchemaParser and RuntimeWiring",
+    "Async/non-blocking execution with CompletableFuture support",
+    "DataLoader integration for N+1 query batching",
+    "Incremental delivery with @defer and @stream support",
+    "Pluggable Instrumentation API for tracing, metrics, and observability",
+    "Built-in query complexity and depth limiting",
+    "Persisted query support",
+    "Relay pagination helpers",
+    "Custom scalar types and schema directives"
+  ],
+  "publicApiSurface": [
+    "GraphQL (main entry point)",
+    "GraphQLSchema",
+    "ExecutionInput",
+    "ExecutionResult",
+    "DataFetcher<T>",
+    "DataFetchingEnvironment",
+    "RuntimeWiring",
+    "SchemaParser",
+    "SchemaGenerator",
+    "TypeRuntimeWiring",
+    "Instrumentation",
+    "ExecutionStrategy",
+    "AsyncExecutionStrategy",
+    "AsyncSerialExecutionStrategy",
+    "SubscriptionExecutionStrategy",
+    "PreparsedDocumentProvider",
+    "DataFetcherExceptionHandler",
+    "GraphQLObjectType",
+    "GraphQLInterfaceType",
+    "GraphQLUnionType",
+    "GraphQLScalarType",
+    "GraphQLEnumType",
+    "GraphQLInputObjectType",
+    "Coercing<I, O>",
+    "TypeResolver",
+    "Relay",
+    "SimpleListConnection",
+    "MaxQueryComplexityInstrumentation",
+    "MaxQueryDepthInstrumentation",
+    "QueryTraverser"
+  ]
+}

@@ -1,0 +1,336 @@
+---
+title: "SDL-first GraphQL schema with RuntimeWiring"
+description: "Parse a .graphqls SDL file with SchemaParser, bind data fetchers and type resolvers via RuntimeWiring, and produce an executable schema with SchemaGenerator."
+keywords: ["graphql-java", "SDL", "SchemaParser", "RuntimeWiring", "SchemaGenerator", "WiringFactory", "sdl-first"]
+---
+
+The SDL-first approach lets you write the schema as a plain `.graphqls` text file — the same language that GraphQL designers, frontend teams, and API clients all speak — and then attach Java runtime behaviour through `RuntimeWiring`. The separation keeps the type contract human-readable while the Java code focuses purely on data access.
+
+The three-step process is always the same:
+
+1. Parse the SDL into a `TypeDefinitionRegistry` with `SchemaParser`.
+2. Build a `RuntimeWiring` that maps each type and field to a `DataFetcher`, and each abstract type to a `TypeResolver`.
+3. Combine them into an executable `GraphQLSchema` with `SchemaGenerator.makeExecutableSchema()`.
+
+## Parsing SDL
+
+`SchemaParser` turns SDL text into a `TypeDefinitionRegistry`. It accepts a `String`, a `File`, a `Reader`, or an `InputStream`.
+
+<CodeGroup>
+
+```java Parse from string
+import graphql.schema.idl.SchemaParser;
+import graphql.schema.idl.TypeDefinitionRegistry;
+
+String sdl = """
+    type Query {
+        book(id: ID!): Book
+        books: [Book!]!
+    }
+
+    type Book {
+        id: ID!
+        title: String!
+        author: Author!
+    }
+
+    type Author {
+        id: ID!
+        name: String!
+    }
+    """;
+
+TypeDefinitionRegistry typeRegistry = new SchemaParser().parse(sdl);
+```
+
+```java Parse from file
+import java.io.File;
+
+File schemaFile = new File("src/main/resources/schema.graphqls");
+TypeDefinitionRegistry typeRegistry = new SchemaParser().parse(schemaFile);
+```
+
+```java Parse from classpath stream
+import java.io.InputStream;
+
+InputStream stream = getClass().getResourceAsStream("/schema.graphqls");
+TypeDefinitionRegistry typeRegistry = new SchemaParser().parse(stream);
+```
+
+</CodeGroup>
+
+<Note>
+`SchemaParser.parse()` throws `SchemaProblem` (a `RuntimeException`) if the SDL contains syntax errors. Validate your SDL in CI or during application startup to surface problems early.
+</Note>
+
+## Building RuntimeWiring
+
+`RuntimeWiring` is the glue between the SDL structure and the Java code that runs behind it. You build it with `RuntimeWiring.newRuntimeWiring()`.
+
+### Wiring data fetchers with type()
+
+The most common wiring task is attaching a `DataFetcher` to a field. The `type()` method takes a type name and a lambda that configures `TypeRuntimeWiring`:
+
+```java
+import graphql.schema.idl.RuntimeWiring;
+import graphql.schema.idl.TypeRuntimeWiring;
+import graphql.schema.DataFetcher;
+
+DataFetcher<Book> bookByIdFetcher = env -> {
+    String id = env.getArgument("id");
+    return bookRepository.findById(id);
+};
+
+DataFetcher<List<Book>> allBooksFetcher = env -> bookRepository.findAll();
+
+DataFetcher<Author> authorFetcher = env -> {
+    Book book = env.getSource();
+    return authorRepository.findById(book.getAuthorId());
+};
+
+RuntimeWiring runtimeWiring = RuntimeWiring.newRuntimeWiring()
+        .type("Query", builder -> builder
+                .dataFetcher("book", bookByIdFetcher)
+                .dataFetcher("books", allBooksFetcher))
+        .type("Book", builder -> builder
+                .dataFetcher("author", authorFetcher))
+        .build();
+```
+
+<Tip>
+Fields that map directly to a Java bean property of the same name do not need an explicit data fetcher. `PropertyDataFetcher` is used as the fallback and resolves values via getter methods or public fields.
+</Tip>
+
+### Wiring type resolvers for interfaces and unions
+
+Every interface and union in the SDL must have a `TypeResolver`. Register it with `.typeResolver(...)` on the `TypeRuntimeWiring.Builder`:
+
+```java
+import graphql.schema.TypeResolver;
+
+String sdlWithInterface = """
+    interface Node {
+        id: ID!
+    }
+    type User implements Node { id: ID!, email: String! }
+    type Post implements Node { id: ID!, title: String! }
+    union SearchResult = User | Post
+    type Query {
+        node(id: ID!): Node
+        search(term: String!): [SearchResult!]!
+    }
+    """;
+
+TypeDefinitionRegistry registry = new SchemaParser().parse(sdlWithInterface);
+
+TypeResolver nodeResolver = env -> {
+    Object obj = env.getObject();
+    if (obj instanceof User) return env.getSchema().getObjectType("User");
+    if (obj instanceof Post) return env.getSchema().getObjectType("Post");
+    return null;
+};
+
+RuntimeWiring wiring = RuntimeWiring.newRuntimeWiring()
+        .type("Query", b -> b
+                .dataFetcher("node", env -> nodeService.findById(env.getArgument("id")))
+                .dataFetcher("search", env -> searchService.search(env.getArgument("term"))))
+        .type("Node", b -> b.typeResolver(nodeResolver))
+        .type("SearchResult", b -> b.typeResolver(nodeResolver))
+        .build();
+```
+
+### Registering custom scalars
+
+Custom scalars defined in the SDL must be backed by a `GraphQLScalarType` instance registered on the wiring:
+
+```java
+import graphql.schema.GraphQLScalarType;
+
+GraphQLScalarType dateScalar = /* see scalars-and-enums page */;
+
+RuntimeWiring wiring = RuntimeWiring.newRuntimeWiring()
+        .scalar(dateScalar)
+        .type("Query", b -> b.dataFetcher("today", env -> LocalDate.now()))
+        .build();
+```
+
+## Generating the executable schema
+
+`SchemaGenerator.makeExecutableSchema()` merges the `TypeDefinitionRegistry` with the `RuntimeWiring` to produce a fully executable `GraphQLSchema`:
+
+```java
+import graphql.schema.idl.SchemaGenerator;
+import graphql.schema.GraphQLSchema;
+
+GraphQLSchema schema = new SchemaGenerator()
+        .makeExecutableSchema(typeRegistry, runtimeWiring);
+```
+
+`makeExecutableSchema` throws `SchemaProblem` if any type resolver is missing or if the wiring is incomplete for the types declared in the SDL.
+
+## Complete working example
+
+<Steps>
+  <Step title="Write the SDL file">
+    Create `src/main/resources/schema.graphqls`:
+
+    ```graphql
+    scalar Date
+
+    interface Node {
+      id: ID!
+    }
+
+    type Author implements Node {
+      id: ID!
+      name: String!
+      joinedOn: Date
+    }
+
+    type Book implements Node {
+      id: ID!
+      title: String!
+      author: Author!
+      publishedOn: Date
+    }
+
+    union SearchResult = Author | Book
+
+    type Query {
+      node(id: ID!): Node
+      book(id: ID!): Book
+      books: [Book!]!
+      search(term: String!): [SearchResult!]!
+    }
+
+    type Mutation {
+      addBook(title: String!, authorId: ID!): Book!
+    }
+    ```
+  </Step>
+
+  <Step title="Parse the SDL">
+    ```java
+    TypeDefinitionRegistry typeRegistry =
+            new SchemaParser().parse(getClass().getResourceAsStream("/schema.graphqls"));
+    ```
+  </Step>
+
+  <Step title="Implement the Coercing for Date scalar">
+    See [scalars-and-enums](/schema/scalars-and-enums) for a full `Coercing` implementation. For now assume `DateScalar.INSTANCE` is available.
+  </Step>
+
+  <Step title="Build RuntimeWiring">
+    ```java
+    TypeResolver nodeResolver = env -> {
+        Object src = env.getObject();
+        if (src instanceof Author) return env.getSchema().getObjectType("Author");
+        if (src instanceof Book)   return env.getSchema().getObjectType("Book");
+        return null;
+    };
+
+    RuntimeWiring wiring = RuntimeWiring.newRuntimeWiring()
+            .scalar(DateScalar.INSTANCE)
+            .type("Query", b -> b
+                    .dataFetcher("node",   env -> nodeService.findById(env.getArgument("id")))
+                    .dataFetcher("book",   env -> bookRepo.findById(env.getArgument("id")))
+                    .dataFetcher("books",  env -> bookRepo.findAll())
+                    .dataFetcher("search", env -> searchService.search(env.getArgument("term"))))
+            .type("Mutation", b -> b
+                    .dataFetcher("addBook", env -> bookRepo.create(
+                            env.getArgument("title"),
+                            env.getArgument("authorId"))))
+            .type("Node", b -> b.typeResolver(nodeResolver))
+            .type("SearchResult", b -> b.typeResolver(nodeResolver))
+            .build();
+    ```
+  </Step>
+
+  <Step title="Generate the schema">
+    ```java
+    GraphQLSchema schema = new SchemaGenerator()
+            .makeExecutableSchema(typeRegistry, wiring);
+    ```
+  </Step>
+</Steps>
+
+## WiringFactory for dynamic wiring
+
+When you have many types or want to drive wiring decisions from directives, a `WiringFactory` lets you intercept each element during schema generation rather than enumerating every field by name.
+
+```java
+import graphql.schema.idl.WiringFactory;
+import graphql.schema.idl.FieldWiringEnvironment;
+import graphql.schema.idl.InterfaceWiringEnvironment;
+
+WiringFactory dynamicFactory = new WiringFactory() {
+
+    @Override
+    public boolean providesDataFetcher(FieldWiringEnvironment env) {
+        // Wire all fields that carry a @db directive
+        return env.getFieldDefinition().hasDirective("db");
+    }
+
+    @Override
+    public DataFetcher getDataFetcher(FieldWiringEnvironment env) {
+        String table = env.getFieldDefinition()
+                .getDirective("db").getArgument("table").getValue().toString();
+        return dbFetcherFactory.forTable(table);
+    }
+
+    @Override
+    public boolean providesTypeResolver(InterfaceWiringEnvironment env) {
+        return true; // handle all interfaces
+    }
+
+    @Override
+    public TypeResolver getTypeResolver(InterfaceWiringEnvironment env) {
+        return typeResolverRegistry.getFor(env.getInterfaceTypeDefinition().getName());
+    }
+};
+
+RuntimeWiring wiring = RuntimeWiring.newRuntimeWiring()
+        .wiringFactory(dynamicFactory)
+        .build();
+```
+
+`WiringFactory` methods are checked first; the explicit per-field registrations on `TypeRuntimeWiring` act as a fallback.
+
+## Merging multiple SDL files
+
+Parse each file separately and merge the registries using `TypeDefinitionRegistry.merge()`:
+
+```java
+SchemaParser parser = new SchemaParser();
+TypeDefinitionRegistry merged = new TypeDefinitionRegistry();
+
+merged.merge(parser.parse(new File("schema/query.graphqls")));
+merged.merge(parser.parse(new File("schema/mutation.graphqls")));
+merged.merge(parser.parse(new File("schema/scalars.graphqls")));
+
+GraphQLSchema schema = new SchemaGenerator().makeExecutableSchema(merged, wiring);
+```
+
+<Note>
+`TypeDefinitionRegistry.merge()` throws if you register the same named type in two files. Use SDL type extensions (`extend type Query { ... }`) to spread root types across files.
+</Note>
+
+## Mocked schemas for testing
+
+`SchemaGenerator.createdMockedSchema(String)` is a convenience method that produces a schema with trivial mock resolvers — useful for tooling, schema validation, and tests that only inspect the type structure:
+
+```java
+GraphQLSchema mockedSchema = SchemaGenerator.createdMockedSchema(sdlString);
+// Queries can be parsed and introspected but will return null for all data fields
+```
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Schema fundamentals" icon="book" href="/schema/schema-definition">
+    Understand the six type categories and how root operation types are structured.
+  </Card>
+  <Card title="Custom scalars and enums" icon="puzzle" href="/schema/scalars-and-enums">
+    Implement Coercing for custom scalars and map SDL enum values to Java constants.
+  </Card>
+</CardGroup>

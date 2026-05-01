@@ -1,0 +1,240 @@
+---
+title: "Instrumenting GraphQL Java for tracing and metrics"
+description: "Hook into every stage of GraphQL execution with the Instrumentation API to collect timing data, log field fetches, and compose multiple instrumentations."
+---
+
+Instrumentation gives you precise visibility into every phase of a GraphQL request — from the moment an `ExecutionInput` arrives to the moment the final `ExecutionResult` leaves. Common uses include request timing, distributed tracing, slow-field detection, audit logging, and feeding custom metrics pipelines. The API is designed around lifecycle hooks that fire before and after each discrete phase, keeping cross-cutting concerns out of your business logic.
+
+## The Instrumentation interface
+
+`Instrumentation` is a `@PublicSpi` interface. Every method has a default no-op implementation, so you only override what you care about.
+
+The key lifecycle hook methods are:
+
+| Method | Phase |
+|---|---|
+| `beginExecution` | Very start of query execution |
+| `beginParse` | Just before the query string is parsed |
+| `beginValidation` | Just before the parsed document is validated |
+| `beginExecuteOperation` | Just before the selected operation runs |
+| `beginExecutionStrategy` | Each time an execution strategy is entered |
+| `beginFieldExecution` | Just before each field is resolved (via `beginFieldExecution` on `Instrumentation`) |
+| `beginFieldFetch` | Just before each `DataFetcher` is called |
+| `beginFieldCompletion` | Just before a scalar/object field is completed |
+| `beginFieldListCompletion` | Just before a list field is completed |
+
+Instrument methods let you mutate the pipeline objects themselves:
+
+| Method | What you can replace |
+|---|---|
+| `instrumentExecutionInput` | The `ExecutionInput` before any processing |
+| `instrumentDocumentAndVariables` | The parsed document and coerced variables |
+| `instrumentSchema` | The `GraphQLSchema` used for this execution |
+| `instrumentDataFetcher` | The `DataFetcher` about to be called |
+| `instrumentExecutionResult` | The final `ExecutionResult` |
+
+### InstrumentationContext
+
+Every `beginXxx` method returns a nullable `InstrumentationContext<T>`. The engine calls it back when the step completes:
+
+```java
+public interface InstrumentationContext<T> {
+    void onDispatched();
+    void onCompleted(@Nullable T result, @Nullable Throwable t);
+}
+```
+
+Return `null` (or `SimpleInstrumentationContext.noOp()`) when you have nothing to do at completion time.
+
+### InstrumentationState
+
+Because GraphQL executions can span multiple threads, each execution gets its own state object. Override `createStateAsync` (or `createState`) to supply one:
+
+```java
+public interface InstrumentationState {
+    static <T extends InstrumentationState> T ofState(InstrumentationState rawState) { ... }
+}
+```
+
+The state is passed as the second argument to every hook method on the same execution, so you can safely accumulate data without static fields or thread-locals.
+
+## SimplePerformantInstrumentation — the recommended base class
+
+`SimplePerformantInstrumentation` is a concrete class that implements every `Instrumentation` method as a no-op. It is the correct starting point for new implementations:
+
+```java
+public class SimplePerformantInstrumentation implements Instrumentation {
+    public static final SimplePerformantInstrumentation INSTANCE = new SimplePerformantInstrumentation();
+    // all methods are no-ops
+}
+```
+
+<Note>
+`SimpleInstrumentation` still exists but has been deprecated since 2022. Use `SimplePerformantInstrumentation` instead. The older class delegated through deprecated bridge methods which allocate extra objects on every call.
+</Note>
+
+## Building a complete timing instrumentation
+
+The example below records the wall-clock time of the entire execution and each individual field fetch.
+
+<Steps>
+<Step title="Define a per-execution state object">
+
+```java
+import graphql.execution.instrumentation.InstrumentationState;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+public class TimingState implements InstrumentationState {
+    public final long executionStartNanos = System.nanoTime();
+    public final Map<String, Long> fieldStartNanos = new ConcurrentHashMap<>();
+}
+```
+
+</Step>
+<Step title="Extend SimplePerformantInstrumentation">
+
+```java
+import graphql.ExecutionResult;
+import graphql.ExecutionResultImpl;
+import graphql.execution.instrumentation.FieldFetchingInstrumentationContext;
+import graphql.execution.instrumentation.InstrumentationContext;
+import graphql.execution.instrumentation.InstrumentationState;
+import graphql.execution.instrumentation.SimplePerformantInstrumentation;
+import graphql.execution.instrumentation.parameters.InstrumentationCreateStateParameters;
+import graphql.execution.instrumentation.parameters.InstrumentationExecutionParameters;
+import graphql.execution.instrumentation.parameters.InstrumentationFieldFetchParameters;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.logging.Logger;
+
+import static graphql.execution.instrumentation.InstrumentationState.ofState;
+
+public class TimingInstrumentation extends SimplePerformantInstrumentation {
+
+    private static final Logger log = Logger.getLogger(TimingInstrumentation.class.getName());
+
+    @Override
+    public InstrumentationState createState(InstrumentationCreateStateParameters params) {
+        return new TimingState();
+    }
+
+    @Override
+    public FieldFetchingInstrumentationContext beginFieldFetch(
+            InstrumentationFieldFetchParameters params,
+            InstrumentationState rawState) {
+
+        TimingState state = ofState(rawState);
+        String fieldPath = params.getEnvironment().getExecutionStepInfo().getPath().toString();
+        state.fieldStartNanos.put(fieldPath, System.nanoTime());
+
+        return new FieldFetchingInstrumentationContext() {
+            @Override public void onDispatched() {}
+            @Override public void onFetchedValue(Object value) {}
+            @Override public void onCompleted(Object result, Throwable t) {
+                long elapsed = System.nanoTime() - state.fieldStartNanos.getOrDefault(fieldPath, 0L);
+                log.fine(() -> "field " + fieldPath + " fetched in " + elapsed / 1_000_000 + " ms");
+            }
+        };
+    }
+
+    @Override
+    public CompletableFuture<ExecutionResult> instrumentExecutionResult(
+            ExecutionResult result,
+            InstrumentationExecutionParameters params,
+            InstrumentationState rawState) {
+
+        TimingState state = ofState(rawState);
+        long totalMs = (System.nanoTime() - state.executionStartNanos) / 1_000_000;
+        log.info(() -> "execution completed in " + totalMs + " ms");
+
+        Map<Object, Object> ext = new LinkedHashMap<>(
+                result.getExtensions() != null ? result.getExtensions() : Map.of());
+        ext.put("executionTimeMs", totalMs);
+
+        ExecutionResult updated = ExecutionResultImpl.newExecutionResult()
+                .from(result)
+                .extensions(ext)
+                .build();
+        return CompletableFuture.completedFuture(updated);
+    }
+}
+```
+
+</Step>
+<Step title="Register the instrumentation on GraphQL">
+
+```java
+import graphql.GraphQL;
+import graphql.schema.GraphQLSchema;
+
+GraphQLSchema schema = buildSchema();
+
+GraphQL graphQL = GraphQL.newGraphQL(schema)
+        .instrumentation(new TimingInstrumentation())
+        .build();
+```
+
+</Step>
+</Steps>
+
+## ChainedInstrumentation — composing multiple instrumentations
+
+You rarely need only one instrumentation. `ChainedInstrumentation` runs a list of instrumentations in declaration order, passing each one's output as the next's input for the `instrumentXxx` methods:
+
+```java
+import graphql.execution.instrumentation.ChainedInstrumentation;
+import graphql.execution.instrumentation.tracing.TracingInstrumentation;
+
+GraphQL graphQL = GraphQL.newGraphQL(schema)
+        .instrumentation(new ChainedInstrumentation(
+                new TracingInstrumentation(),
+                new TimingInstrumentation(),
+                new MyMetricsInstrumentation()
+        ))
+        .build();
+```
+
+`ChainedInstrumentation` handles state multiplexing transparently. Each child instrumentation receives only its own `InstrumentationState` object.
+
+<Tip>
+The `List` constructor overload is the most flexible:
+```java
+List<Instrumentation> list = buildInstrumentationList();
+new ChainedInstrumentation(list);
+```
+</Tip>
+
+## Built-in TracingInstrumentation
+
+`TracingInstrumentation` extends `SimplePerformantInstrumentation` and appends a `tracing` key to the `ExecutionResult` extensions using the Apollo Tracing format:
+
+```java
+import graphql.execution.instrumentation.tracing.TracingInstrumentation;
+import graphql.execution.instrumentation.tracing.TracingInstrumentation.Options;
+
+GraphQL graphQL = GraphQL.newGraphQL(schema)
+        .instrumentation(new TracingInstrumentation(
+                Options.newOptions().includeTrivialDataFetchers(false)
+        ))
+        .build();
+```
+
+Setting `includeTrivialDataFetchers(false)` suppresses timing for property-accessor fetchers that aren't worth tracking.
+
+<Accordion title="Instrumentation method call order">
+For a single query execution the hooks are called in this order:
+
+1. `createStateAsync`
+2. `instrumentExecutionInput`
+3. `beginExecution`
+4. `beginParse` → parse → `onCompleted`
+5. `instrumentDocumentAndVariables`
+6. `beginValidation` → validate → `onCompleted`
+7. `beginExecuteOperation`
+8. For each field: `beginExecutionStrategy`, `beginFieldExecution`, `beginFieldFetching`, `beginFieldCompletion`
+9. `instrumentExecutionResult`
+10. `beginExecution.onCompleted`
+</Accordion>

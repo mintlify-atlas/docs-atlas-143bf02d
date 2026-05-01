@@ -1,0 +1,326 @@
+---
+title: "Custom scalars and enums in GraphQL Java"
+description: "Implement Coercing to build custom scalar types, use GraphQLEnumType with EnumValuesProvider, and register both in RuntimeWiring or programmatic schemas."
+keywords: ["graphql-java", "custom scalar", "Coercing", "GraphQLScalarType", "GraphQLEnumType", "EnumValuesProvider", "serialize", "parseValue", "parseLiteral"]
+---
+
+Scalars are the leaf nodes of the GraphQL type tree — values that have no sub-fields. graphql-java ships five built-in scalars that the specification mandates, and it exposes a `Coercing` interface that lets you define as many additional scalars as your domain needs. Enum types sit alongside scalars as the other kind of leaf node, mapping a closed set of string constants to Java objects.
+
+## Built-in scalars
+
+The five specification scalars are available as constants on the `graphql.Scalars` class:
+
+| Constant | GraphQL name | Java type |
+|----------|-------------|-----------|
+| `Scalars.GraphQLString` | `String` | `java.lang.String` |
+| `Scalars.GraphQLInt` | `Int` | `java.lang.Integer` (32-bit signed) |
+| `Scalars.GraphQLFloat` | `Float` | `java.lang.Double` (IEEE 754 double) |
+| `Scalars.GraphQLBoolean` | `Boolean` | `java.lang.Boolean` |
+| `Scalars.GraphQLID` | `ID` | Serialized as `String`; accepts `String` or `Long` |
+
+All five are automatically registered in `RuntimeWiring.newRuntimeWiring()` — you do not need to add them explicitly.
+
+## The Coercing interface
+
+Every `GraphQLScalarType` is backed by an implementation of `Coercing<I, O>`:
+
+- `I` is the **internal** Java type used as inputs (the result of `parseValue` and `parseLiteral`).
+- `O` is the **output** Java type serialized when a data fetcher returns a value.
+
+```java
+public interface Coercing<I, O> {
+
+    // Output side — called when a DataFetcher returns a value for this scalar field.
+    O serialize(Object dataFetcherResult, GraphQLContext graphQLContext, Locale locale)
+            throws CoercingSerializeException;
+
+    // Input side — called when a scalar value arrives as a query variable (JSON).
+    I parseValue(Object input, GraphQLContext graphQLContext, Locale locale)
+            throws CoercingParseValueException;
+
+    // Input side — called when a scalar value is inlined in the query document as a literal.
+    I parseLiteral(Value<?> input, CoercedVariables variables,
+                   GraphQLContext graphQLContext, Locale locale)
+            throws CoercingParseLiteralException;
+
+    // Converts a Java value back to an AST literal (used by query generation tools).
+    Value<?> valueToLiteral(Object input, GraphQLContext graphQLContext, Locale locale);
+}
+```
+
+<Note>
+The older single-argument versions of these methods (`serialize(Object)`, `parseValue(Object)`, `parseLiteral(Object)`) are deprecated since 2022-08-22. Implement the four-argument signatures that accept `GraphQLContext` and `Locale` so you can internationalise error messages and access request context.
+</Note>
+
+### Responsibilities of each method
+
+| Method | Triggered by | What you must do |
+|--------|-------------|-----------------|
+| `serialize` | Field resolution — a `DataFetcher` returned a value | Convert the Java object to a wire-safe output. Throw `CoercingSerializeException` on failure. |
+| `parseValue` | Query variables (`{"variable": value}`) | Validate and convert the variable value to the internal type `I`. Throw `CoercingParseValueException` on failure. |
+| `parseLiteral` | Inline literal in the query document | Convert an AST `Value` node to `I`. Throw `CoercingParseLiteralException` on failure. |
+| `valueToLiteral` | Schema introspection / query building tools | Convert a Java value back to an AST `Value`. |
+
+## Building GraphQLScalarType
+
+Use `GraphQLScalarType.newScalar()` with a name and a `Coercing` implementation:
+
+```java
+GraphQLScalarType myScalar = GraphQLScalarType.newScalar()
+        .name("MyScalar")
+        .description("Human-readable description")
+        .coercing(new MyCoercing())
+        .build();
+```
+
+You can optionally set `.specifiedByUrl(String)` to point to a specification document — this is surfaced in introspection.
+
+## Example: Date scalar
+
+The following implementation serializes `java.time.LocalDate` values to `String` in ISO-8601 format and parses them back.
+
+```java
+import graphql.GraphQLContext;
+import graphql.execution.CoercedVariables;
+import graphql.language.StringValue;
+import graphql.language.Value;
+import graphql.schema.Coercing;
+import graphql.schema.CoercingParseLiteralException;
+import graphql.schema.CoercingParseValueException;
+import graphql.schema.CoercingSerializeException;
+import graphql.schema.GraphQLScalarType;
+
+import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
+import java.util.Locale;
+
+public class DateScalar {
+
+    public static final GraphQLScalarType INSTANCE = GraphQLScalarType.newScalar()
+            .name("Date")
+            .description("An ISO-8601 calendar date, e.g. 2024-03-15")
+            .specifiedByUrl("https://scalars.graphql.org/andimarek/local-date")
+            .coercing(new DateCoercing())
+            .build();
+
+    private static class DateCoercing implements Coercing<LocalDate, String> {
+
+        @Override
+        public String serialize(Object dataFetcherResult,
+                                GraphQLContext ctx,
+                                Locale locale) throws CoercingSerializeException {
+            if (dataFetcherResult instanceof LocalDate) {
+                return dataFetcherResult.toString();  // ISO-8601 via LocalDate.toString()
+            }
+            if (dataFetcherResult instanceof String) {
+                // validate it is a well-formed date string
+                try {
+                    LocalDate.parse((String) dataFetcherResult);
+                    return (String) dataFetcherResult;
+                } catch (DateTimeParseException e) {
+                    throw new CoercingSerializeException(
+                            "Cannot serialize '" + dataFetcherResult + "' as a Date", e);
+                }
+            }
+            throw new CoercingSerializeException(
+                    "Expected LocalDate or String, got " + dataFetcherResult.getClass().getSimpleName());
+        }
+
+        @Override
+        public LocalDate parseValue(Object input,
+                                    GraphQLContext ctx,
+                                    Locale locale) throws CoercingParseValueException {
+            if (input instanceof String) {
+                try {
+                    return LocalDate.parse((String) input);
+                } catch (DateTimeParseException e) {
+                    throw new CoercingParseValueException(
+                            "Cannot parse variable value '" + input + "' as a Date", e);
+                }
+            }
+            throw new CoercingParseValueException(
+                    "Expected a String for Date variable, got " + input.getClass().getSimpleName());
+        }
+
+        @Override
+        public LocalDate parseLiteral(Value<?> input,
+                                      CoercedVariables variables,
+                                      GraphQLContext ctx,
+                                      Locale locale) throws CoercingParseLiteralException {
+            if (input instanceof StringValue) {
+                try {
+                    return LocalDate.parse(((StringValue) input).getValue());
+                } catch (DateTimeParseException e) {
+                    throw new CoercingParseLiteralException(
+                            "Cannot parse literal '" + input + "' as a Date", e);
+                }
+            }
+            throw new CoercingParseLiteralException(
+                    "Expected a StringValue AST node for Date, got " + input.getClass().getSimpleName());
+        }
+
+        @Override
+        public Value<?> valueToLiteral(Object input,
+                                       GraphQLContext ctx,
+                                       Locale locale) {
+            return StringValue.newStringValue(input.toString()).build();
+        }
+    }
+}
+```
+
+## GraphQLEnumType
+
+Enum types in graphql-java map each GraphQL enum value name to a Java backing value (typically a Java `enum` constant or a `String`). Build them with `GraphQLEnumType.newEnum()`:
+
+```java
+import graphql.schema.GraphQLEnumType;
+
+GraphQLEnumType episodeEnum = GraphQLEnumType.newEnum()
+        .name("Episode")
+        .description("One of the episodes in the original trilogy")
+        .value("NEWHOPE", Episode.NEWHOPE, "Released in 1977")
+        .value("EMPIRE",  Episode.EMPIRE,  "Released in 1980")
+        .value("JEDI",    Episode.JEDI,    "Released in 1983")
+        .build();
+```
+
+The four-argument overload `.value(name, backingValue, description, deprecationReason)` lets you deprecate individual values. A single-argument overload `.value(name)` maps the name to itself as a `String`.
+
+### EnumValuesProvider in SDL-first schemas
+
+When building via SDL, you cannot attach Java `enum` constants directly. Instead register an `EnumValuesProvider` on the `RuntimeWiring`:
+
+```java
+import graphql.schema.idl.EnumValuesProvider;
+
+RuntimeWiring wiring = RuntimeWiring.newRuntimeWiring()
+        .type("Episode", b -> b
+                .enumValues(name -> Episode.valueOf(name)))
+        .build();
+```
+
+The `EnumValuesProvider` is a `@FunctionalInterface` that receives the SDL value name and returns the Java backing value. The example above delegates straight to `Enum.valueOf()` which works when the Java enum constants match the GraphQL names exactly.
+
+<Tip>
+If your Java enum constants use a different naming convention (e.g. lowercase), transform the name before calling `valueOf`:
+
+```java
+.enumValues(name -> Episode.valueOf(name.toUpperCase()))
+```
+</Tip>
+
+## Registering custom scalars
+
+<Tabs>
+  <Tab title="SDL-first (RuntimeWiring)">
+    ```java
+    RuntimeWiring wiring = RuntimeWiring.newRuntimeWiring()
+            .scalar(DateScalar.INSTANCE)
+            .type("Query", b -> b
+                    .dataFetcher("today", env -> LocalDate.now()))
+            .build();
+
+    TypeDefinitionRegistry registry = new SchemaParser().parse("""
+            scalar Date
+            type Query { today: Date! }
+            """);
+
+    GraphQLSchema schema = new SchemaGenerator()
+            .makeExecutableSchema(registry, wiring);
+    ```
+
+    <Note>
+    The name passed to `.scalar()` must match exactly the name used in the SDL (`scalar Date`).
+    </Note>
+  </Tab>
+  <Tab title="Code-first (GraphQLSchema.Builder)">
+    ```java
+    GraphQLObjectType queryType = GraphQLObjectType.newObject()
+            .name("Query")
+            .field(f -> f.name("today").type(DateScalar.INSTANCE))
+            .build();
+
+    GraphQLSchema schema = GraphQLSchema.newSchema()
+            .query(queryType)
+            // No explicit scalar registration needed for code-first:
+            // GraphQLScalarType is referenced directly as a field type.
+            .build();
+    ```
+  </Tab>
+</Tabs>
+
+## Registering enums in SDL-first schemas
+
+```graphql
+# schema.graphqls
+enum Status {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+type Article {
+  id: ID!
+  title: String!
+  status: Status!
+}
+
+type Query {
+  articles(status: Status): [Article!]!
+}
+```
+
+```java
+// Java enum
+public enum ArticleStatus { DRAFT, PUBLISHED, ARCHIVED }
+
+// Wiring
+RuntimeWiring wiring = RuntimeWiring.newRuntimeWiring()
+        .type("Query", b -> b
+                .dataFetcher("articles", env -> {
+                    ArticleStatus status = env.getArgument("status");
+                    return articleRepo.findByStatus(status);
+                }))
+        .type("Status", b -> b
+                .enumValues(name -> ArticleStatus.valueOf(name)))
+        .build();
+```
+
+When graphql-java parses `status: PUBLISHED` from a query, it calls the `EnumValuesProvider` to convert the string `"PUBLISHED"` to `ArticleStatus.PUBLISHED` before passing it to the data fetcher as `env.getArgument("status")`.
+
+## Summary of builder APIs
+
+<AccordionGroup>
+  <Accordion title="GraphQLScalarType.Builder">
+    | Method | Required | Description |
+    |--------|----------|-------------|
+    | `.name(String)` | Yes | The scalar name as it appears in the schema |
+    | `.description(String)` | No | Human-readable description |
+    | `.coercing(Coercing)` | Yes | The serialization/parsing implementation |
+    | `.specifiedByUrl(String)` | No | URL to the scalar specification |
+  </Accordion>
+
+  <Accordion title="GraphQLEnumType.Builder">
+    | Method | Description |
+    |--------|-------------|
+    | `.name(String)` | The enum type name |
+    | `.description(String)` | Description for introspection |
+    | `.value(String)` | Add a value that maps to itself as a String |
+    | `.value(String, Object)` | Add a value with a Java backing object |
+    | `.value(String, Object, String)` | Add a value with description |
+    | `.value(String, Object, String, String)` | Add a value with description and deprecation reason |
+    | `.value(GraphQLEnumValueDefinition)` | Add a pre-built value definition |
+  </Accordion>
+</AccordionGroup>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Schema fundamentals" icon="book" href="/schema/schema-definition">
+    Review the six type categories and how they fit together in a GraphQLSchema.
+  </Card>
+  <Card title="SDL-first approach" icon="file-text" href="/schema/sdl-first">
+    Wire custom scalars and enum providers into a SDL-driven schema with RuntimeWiring.
+  </Card>
+</CardGroup>

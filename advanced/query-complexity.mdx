@@ -1,0 +1,229 @@
+---
+title: "Limit query complexity and depth in GraphQL Java APIs"
+description: "Protect your GraphQL API from expensive queries by configuring depth and complexity limits using built-in instrumentations and validation-based controls."
+---
+
+Without explicit guards, a single malicious or accidental GraphQL query can cause a server to perform an exponential number of database calls or consume gigabytes of memory. GraphQL Java provides two complementary layers of defence: lightweight validation-phase limits via `QueryComplexityLimits`, and execution-phase limits through `MaxQueryDepthInstrumentation` and `MaxQueryComplexityInstrumentation`.
+
+## Validation-phase limits with QueryComplexityLimits
+
+`QueryComplexityLimits` is checked during the validation phase, before any execution begins. The defaults (`maxDepth=100`, `maxFieldsCount=100_000`) are applied automatically to every request. Customise them per-request by placing an instance in the `GraphQLContext`:
+
+```java
+import graphql.ExecutionInput;
+import graphql.validation.QueryComplexityLimits;
+
+QueryComplexityLimits limits = QueryComplexityLimits.newLimits()
+        .maxDepth(10)
+        .maxFieldsCount(500)
+        .build();
+
+ExecutionInput executionInput = ExecutionInput.newExecutionInput()
+        .query(query)
+        .graphQLContext(ctx -> ctx.put(QueryComplexityLimits.KEY, limits))
+        .build();
+```
+
+To disable limits entirely for a request (for example, during trusted internal operations):
+
+```java
+executionInput.getGraphQLContext().put(QueryComplexityLimits.KEY, QueryComplexityLimits.NONE);
+```
+
+To change the global defaults in tests or startup code:
+
+```java
+// disable globally (restore with QueryComplexityLimits.DEFAULT)
+QueryComplexityLimits.setDefaultLimits(QueryComplexityLimits.NONE);
+```
+
+<Warning>
+`maxFieldsCount` counts fields at every fragment spread site, not unique fields. A fragment spread inside a loop quickly multiplies the effective count.
+</Warning>
+
+## MaxQueryDepthInstrumentation
+
+`MaxQueryDepthInstrumentation` aborts execution when the nesting depth of a query exceeds a threshold. It uses `QueryTraverser` internally to walk the document and measure path length.
+
+```java
+import graphql.GraphQL;
+import graphql.analysis.MaxQueryDepthInstrumentation;
+
+GraphQL graphQL = GraphQL.newGraphQL(schema)
+        .instrumentation(new MaxQueryDepthInstrumentation(10))
+        .build();
+```
+
+A query like the following would be rejected when the limit is `5`:
+
+```graphql
+{
+  user {           # depth 1
+    friends {      # depth 2
+      friends {    # depth 3
+        friends {  # depth 4
+          friends {  # depth 5
+            friends {  # depth 6 — rejected
+              name
+            }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+### Custom exceeded handler
+
+The second constructor accepts a `Function<QueryDepthInfo, Boolean>`. Return `false` to log without aborting; return `true` (the default) to throw an `AbortExecutionException`:
+
+```java
+import graphql.analysis.MaxQueryDepthInstrumentation;
+import graphql.analysis.QueryDepthInfo;
+
+MaxQueryDepthInstrumentation depthInstrumentation = new MaxQueryDepthInstrumentation(
+        10,
+        (QueryDepthInfo info) -> {
+            metrics.increment("graphql.depth.exceeded");
+            log.warn("Query depth {} exceeded limit", info.getDepth());
+            return true; // still abort
+        }
+);
+```
+
+## MaxQueryComplexityInstrumentation
+
+Depth alone is insufficient for APIs where some fields are cheap (a scalar) and others are expensive (a paginated list backed by a database query). `MaxQueryComplexityInstrumentation` assigns a numeric cost to every field and aborts when the total exceeds the limit.
+
+### Default calculator
+
+The default formula is `1 + childComplexity`:
+
+```java
+import graphql.GraphQL;
+import graphql.analysis.MaxQueryComplexityInstrumentation;
+
+GraphQL graphQL = GraphQL.newGraphQL(schema)
+        .instrumentation(new MaxQueryComplexityInstrumentation(100))
+        .build();
+```
+
+### FieldComplexityCalculator
+
+For fine-grained control, supply a `FieldComplexityCalculator`. It receives a `FieldComplexityEnvironment` describing the current field and the summed complexity of all its children, and returns an `int`:
+
+```java
+@FunctionalInterface
+public interface FieldComplexityCalculator {
+    int calculate(FieldComplexityEnvironment environment, int childComplexity);
+}
+```
+
+`FieldComplexityEnvironment` provides:
+
+- `getField()` — the AST `Field` node
+- `getFieldDefinition()` — the `GraphQLFieldDefinition` from the schema
+- `getParentType()` — the `GraphQLCompositeType` that contains this field
+- `getArguments()` — coerced argument map for this field
+- `getParentEnvironment()` — the parent field's environment (nullable)
+
+### Example: list fields cost more
+
+```java
+import graphql.analysis.FieldComplexityCalculator;
+import graphql.analysis.FieldComplexityEnvironment;
+import graphql.analysis.MaxQueryComplexityInstrumentation;
+
+FieldComplexityCalculator calculator = (FieldComplexityEnvironment env, int childComplexity) -> {
+    // list connections are expensive — charge by page size
+    String fieldName = env.getFieldDefinition().getName();
+    if (fieldName.endsWith("Connection") || fieldName.endsWith("List")) {
+        Object first = env.getArguments().get("first");
+        int pageSize = (first instanceof Integer) ? (Integer) first : 20;
+        return pageSize * (1 + childComplexity);
+    }
+    // mutations cost more than queries
+    if (env.getParentType().getName().equals("Mutation")) {
+        return 10 + childComplexity;
+    }
+    return 1 + childComplexity;
+};
+
+GraphQL graphQL = GraphQL.newGraphQL(schema)
+        .instrumentation(new MaxQueryComplexityInstrumentation(200, calculator))
+        .build();
+```
+
+### Custom exceeded handler
+
+Like `MaxQueryDepthInstrumentation`, the complexity variant accepts a `Function<QueryComplexityInfo, Boolean>`:
+
+```java
+import graphql.analysis.MaxQueryComplexityInstrumentation;
+import graphql.analysis.QueryComplexityInfo;
+
+MaxQueryComplexityInstrumentation complexityInstrumentation = new MaxQueryComplexityInstrumentation(
+        200,
+        calculator,
+        (QueryComplexityInfo info) -> {
+            log.warn("Query complexity {} exceeded limit 200", info.getComplexity());
+            return true;
+        }
+);
+```
+
+## Combining depth and complexity limits
+
+Use `ChainedInstrumentation` to apply both checks simultaneously:
+
+```java
+import graphql.GraphQL;
+import graphql.analysis.MaxQueryComplexityInstrumentation;
+import graphql.analysis.MaxQueryDepthInstrumentation;
+import graphql.execution.instrumentation.ChainedInstrumentation;
+
+GraphQL graphQL = GraphQL.newGraphQL(schema)
+        .instrumentation(new ChainedInstrumentation(
+                new MaxQueryDepthInstrumentation(15),
+                new MaxQueryComplexityInstrumentation(300, calculator)
+        ))
+        .build();
+```
+
+The `ChainedInstrumentation` runs depth checking first, then complexity checking. A query must pass both checks before any resolver runs.
+
+<Tip>
+Combine `ChainedInstrumentation` with `QueryComplexityLimits` for defence in depth: validation-phase limits catch obviously abusive queries before the instrumentation phase even runs.
+</Tip>
+
+## Custom query analysis with QueryTraverser
+
+When you need more control than the built-in instrumentations provide, use `QueryTraverser` directly to walk the document with full schema-type awareness:
+
+```java
+import graphql.analysis.QueryTraverser;
+import graphql.analysis.QueryVisitorFieldEnvironment;
+import graphql.execution.CoercedVariables;
+
+QueryTraverser traverser = QueryTraverser.newQueryTraverser()
+        .schema(executionContext.getGraphQLSchema())
+        .document(executionContext.getDocument())
+        .operationName(executionContext.getExecutionInput().getOperationName())
+        .coercedVariables(executionContext.getCoercedVariables())
+        .build();
+
+// count total fields in the operation
+int fieldCount = traverser.reducePreOrder(
+        (QueryVisitorFieldEnvironment env, Integer acc) -> acc + 1,
+        0
+);
+```
+
+`QueryTraverser` evaluates `@skip`/`@include` directives, follows fragment spreads, and exposes the parent type at every field — making it suitable for cost analysis, whitelisting, field-usage logging, and more.
+
+<Accordion title="Interaction between QueryComplexityLimits and instrumentation">
+`QueryComplexityLimits` runs during **validation** and rejects a document before execution starts.
+`MaxQueryDepthInstrumentation` and `MaxQueryComplexityInstrumentation` run during **execution** inside `beginExecuteOperation`.
+Both can be active at the same time; they complement rather than duplicate each other.
+</Accordion>

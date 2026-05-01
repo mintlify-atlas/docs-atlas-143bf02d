@@ -1,0 +1,284 @@
+---
+title: "GraphQL subscriptions using reactive streams in graphql-java"
+description: "Set up subscription operations in graphql-java, wire a Publisher as the event source, and consume the resulting stream of ExecutionResult values."
+keywords: ["graphql-java subscriptions", "SubscriptionExecutionStrategy", "Publisher", "reactive streams", "RxJava", "Project Reactor"]
+---
+
+GraphQL subscriptions let clients receive a stream of events rather than a single response. In graphql-java, a subscription operation returns an `ExecutionResult` whose `getData()` value is a reactive-streams `Publisher<ExecutionResult>`. Each item the publisher emits is a fully resolved `ExecutionResult` — the same structure you get from a normal query — built by running the subscription's selection set over the incoming event payload.
+
+## How subscriptions work
+
+<Steps>
+  <Step title="Define a Subscription type in your schema">
+    Add a `Subscription` root type with fields whose data fetchers return a `Publisher` (or `Flow.Publisher`) of event payloads.
+
+    ```graphql
+    type Subscription {
+        commentAdded(postId: ID!): Comment
+    }
+
+    type Comment {
+        id: ID!
+        content: String!
+        author: String!
+    }
+    ```
+  </Step>
+  <Step title="Implement the data fetcher">
+    The data fetcher for a subscription field must return a `Publisher<T>` (reactive streams) or `Flow.Publisher<T>` (JDK 9+). graphql-java adapts `Flow.Publisher` automatically.
+
+    ```java
+    DataFetcher<Publisher<Comment>> commentAddedFetcher = env -> {
+        String postId = env.getArgument("postId");
+        // Return a reactive stream of Comment objects for this post
+        return commentService.watchComments(postId);
+    };
+    ```
+
+    Register it like any other data fetcher:
+
+    ```java
+    RuntimeWiring runtimeWiring = RuntimeWiring.newRuntimeWiring()
+            .type("Subscription", builder ->
+                    builder.dataFetcher("commentAdded", commentAddedFetcher))
+            .build();
+    ```
+  </Step>
+  <Step title="Execute the subscription operation">
+    Use `graphQL.execute()` (or `executeAsync()`) with a subscription document. The result's `getData()` is the `Publisher<ExecutionResult>`.
+
+    ```java
+    String subscriptionQuery = """
+            subscription WatchComments($postId: ID!) {
+                commentAdded(postId: $postId) {
+                    id
+                    content
+                    author
+                }
+            }
+            """;
+
+    ExecutionInput executionInput = ExecutionInput.newExecutionInput()
+            .query(subscriptionQuery)
+            .operationName("WatchComments")
+            .variables(Map.of("postId", "post-42"))
+            .build();
+
+    ExecutionResult subscriptionResult = graphQL.execute(executionInput);
+    ```
+  </Step>
+  <Step title="Subscribe to the publisher">
+    Cast the data to `Publisher<ExecutionResult>` and attach a subscriber. The engine starts event processing only when a subscriber is attached.
+
+    ```java
+    if (subscriptionResult.getErrors().isEmpty()) {
+        Publisher<ExecutionResult> eventStream = subscriptionResult.getData();
+        eventStream.subscribe(new Subscriber<ExecutionResult>() {
+            private Subscription subscription;
+
+            @Override
+            public void onSubscribe(Subscription s) {
+                this.subscription = s;
+                s.request(Long.MAX_VALUE); // request unbounded events
+            }
+
+            @Override
+            public void onNext(ExecutionResult event) {
+                Map<String, Object> data = event.getData();
+                // data = { "commentAdded": { "id": "...", "content": "...", "author": "..." } }
+                broadcastToClient(data);
+            }
+
+            @Override
+            public void onError(Throwable t) {
+                log.error("Subscription error", t);
+            }
+
+            @Override
+            public void onComplete() {
+                log.info("Subscription stream completed");
+            }
+        });
+    }
+    ```
+  </Step>
+</Steps>
+
+## SubscriptionExecutionStrategy
+
+graphql-java uses `SubscriptionExecutionStrategy` for subscription operations. It:
+
+1. Calls the data fetcher for the first field of the subscription selection to obtain the source `Publisher`.
+2. Wraps that publisher in a mapping layer that re-executes the selection set for every event.
+3. Returns an `ExecutionResult` whose data is the mapped `Publisher<ExecutionResult>`.
+
+You do not usually need to interact with this class directly. The default `GraphQL.Builder` wires it automatically. If you need a custom exception handler:
+
+```java
+GraphQL graphQL = GraphQL.newGraphQL(schema)
+        .subscriptionExecutionStrategy(
+                new SubscriptionExecutionStrategy(new MyDataFetcherExceptionHandler()))
+        .build();
+```
+
+### Controlling event ordering
+
+By default, events are published as each sub-selection completes, which may be out of order when sub-selection data fetchers are themselves async. Set the `KEEP_SUBSCRIPTION_EVENTS_ORDERED` flag in the `GraphQLContext` to preserve arrival order:
+
+```java
+ExecutionInput executionInput = ExecutionInput.newExecutionInput()
+        .query(subscriptionQuery)
+        .graphQLContext(ctx -> ctx
+                .put(SubscriptionExecutionStrategy.KEEP_SUBSCRIPTION_EVENTS_ORDERED, true))
+        .build();
+```
+
+## Integrating with reactive libraries
+
+### Project Reactor
+
+```java
+Publisher<ExecutionResult> eventStream = subscriptionResult.getData();
+
+Flux.from(eventStream)
+        .map(ExecutionResult::getData)
+        .map(data -> (Map<String, Object>) data)
+        .subscribe(
+                data -> broadcastToClient(data),
+                err  -> log.error("Subscription error", err),
+                ()   -> log.info("Subscription complete"));
+```
+
+### RxJava
+
+```java
+Publisher<ExecutionResult> eventStream = subscriptionResult.getData();
+
+Flowable.fromPublisher(eventStream)
+        .map(ExecutionResult::getData)
+        .subscribe(
+                data -> broadcastToClient(data),
+                err  -> log.error("Subscription error", err));
+```
+
+<Tip>
+Both Reactor and RxJava accept a `Publisher` (the reactive-streams interface) directly. No adapter is needed because graphql-java's `SubscriptionPublisher` implements `org.reactivestreams.Publisher`.
+</Tip>
+
+## Error handling in subscriptions
+
+There are two places errors can appear:
+
+### Errors before the stream starts
+
+If the subscription query fails to parse, fails validation, or the source data fetcher throws, the `ExecutionResult` returned from `graphQL.execute()` will have errors and no publisher. Always check for errors before casting `getData()`:
+
+```java
+ExecutionResult subscriptionResult = graphQL.execute(executionInput);
+
+if (!subscriptionResult.getErrors().isEmpty()) {
+    subscriptionResult.getErrors().forEach(e ->
+            log.error("Subscription setup error: {}", e.getMessage()));
+    return;
+}
+
+Publisher<ExecutionResult> stream = subscriptionResult.getData();
+```
+
+### Errors within individual events
+
+Each `ExecutionResult` emitted by the publisher may itself contain field-level errors alongside partial data, just like a regular query result:
+
+```java
+Flux.from(eventStream).subscribe(event -> {
+    if (!event.getErrors().isEmpty()) {
+        log.warn("Event contained {} field errors", event.getErrors().size());
+    }
+    Map<String, Object> data = event.getData();
+    if (data != null) {
+        broadcastToClient(data);
+    }
+});
+```
+
+### Unhandled stream errors
+
+If the source `Publisher` signals an error (calls `onError`), the error propagates to the subscriber's `onError` handler. Wrap the stream with a library-level retry or error recovery if you need resilience:
+
+```java
+Flux.from(eventStream)
+        .retry(3)
+        .onErrorResume(err -> {
+            log.error("Stream failed after retries", err);
+            return Flux.empty();
+        })
+        .subscribe(event -> broadcastToClient(event.getData()));
+```
+
+## Complete subscription example
+
+```java
+// Schema setup
+String sdl = """
+        type Query { _dummy: String }
+        type Subscription {
+            stockPrice(ticker: String!): PriceUpdate
+        }
+        type PriceUpdate {
+            ticker: String!
+            price: Float!
+            timestamp: String!
+        }
+        """;
+
+DataFetcher<Publisher<PriceUpdate>> stockPriceFetcher = env -> {
+    String ticker = env.getArgument("ticker");
+    return Flux.interval(Duration.ofSeconds(1))
+            .map(tick -> new PriceUpdate(ticker, fetchCurrentPrice(ticker), Instant.now().toString()))
+            .take(100);
+};
+
+TypeDefinitionRegistry typeRegistry = new SchemaParser().parse(sdl);
+RuntimeWiring runtimeWiring = RuntimeWiring.newRuntimeWiring()
+        .type("Subscription", b -> b.dataFetcher("stockPrice", stockPriceFetcher))
+        .build();
+GraphQLSchema schema = new SchemaGenerator().makeExecutableSchema(typeRegistry, runtimeWiring);
+GraphQL graphQL = GraphQL.newGraphQL(schema).build();
+
+// Subscription operation
+ExecutionInput executionInput = ExecutionInput.newExecutionInput()
+        .query("""
+                subscription PriceWatch($ticker: String!) {
+                    stockPrice(ticker: $ticker) {
+                        ticker
+                        price
+                        timestamp
+                    }
+                }
+                """)
+        .variables(Map.of("ticker", "GOOG"))
+        .build();
+
+ExecutionResult initialResult = graphQL.execute(executionInput);
+
+if (!initialResult.getErrors().isEmpty()) {
+    throw new RuntimeException("Subscription failed: " + initialResult.getErrors());
+}
+
+Publisher<ExecutionResult> priceStream = initialResult.getData();
+
+// Consume with Reactor
+Flux.from(priceStream)
+        .map(event -> {
+            Map<String, Object> update = event.getData();
+            return update; // { "stockPrice": { "ticker": "GOOG", "price": 185.4, ... } }
+        })
+        .doOnError(err -> log.error("Price stream error", err))
+        .subscribe(update -> sendToWebSocket(session, update));
+```
+
+
+
+<Note>
+The data fetcher for the subscription root field must return a `Publisher` (or `Flow.Publisher`) of the **event payload objects** — not of `ExecutionResult`. graphql-java runs the selection set over each payload to produce the `ExecutionResult` values emitted on the output stream.
+</Note>

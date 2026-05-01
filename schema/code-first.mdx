@@ -1,0 +1,342 @@
+---
+title: "Build GraphQL schemas programmatically in Java"
+description: "Step-by-step guide to constructing a GraphQLSchema entirely in Java using GraphQLObjectType, GraphQLFieldDefinition, GraphQLArgument, and related builders."
+keywords: ["graphql-java", "code-first", "programmatic schema", "GraphQLObjectType", "GraphQLFieldDefinition", "TypeResolver"]
+---
+
+The code-first approach constructs a `GraphQLSchema` directly from Java builder calls — no SDL files involved. Every type, field, and argument is defined through an immutable builder, which gives you full IDE support, compile-time type safety, and the ability to generate types from your own data model at startup. This page walks through each builder in the API and assembles a complete working example.
+
+## GraphQLFieldDefinition
+
+A field definition describes a single field on an object or interface type: its name, output type, optional arguments, and optional deprecation reason.
+
+```java
+import graphql.schema.GraphQLFieldDefinition;
+import graphql.schema.GraphQLNonNull;
+
+import static graphql.Scalars.GraphQLString;
+import static graphql.Scalars.GraphQLID;
+
+GraphQLFieldDefinition idField = GraphQLFieldDefinition.newFieldDefinition()
+        .name("id")
+        .description("The unique identifier of this resource")
+        .type(GraphQLNonNull.nonNull(GraphQLID))
+        .build();
+
+GraphQLFieldDefinition nameField = GraphQLFieldDefinition.newFieldDefinition()
+        .name("name")
+        .type(GraphQLString)
+        .deprecate("Use displayName instead")  // marks field as deprecated
+        .build();
+```
+
+The `.type()` method accepts any `GraphQLOutputType` — scalars, object types, interface types, union types, list wrappers (`GraphQLList`), and non-null wrappers (`GraphQLNonNull`).
+
+<Tip>
+Use `GraphQLTypeReference.typeRef("TypeName")` to refer to a type that has not been built yet. The schema builder resolves all forward references at `.build()` time.
+</Tip>
+
+## GraphQLArgument
+
+Arguments are defined with `GraphQLArgument.newArgument()` and attached to a field via `GraphQLFieldDefinition.Builder#argument(...)`.
+
+```java
+import graphql.schema.GraphQLArgument;
+import graphql.language.StringValue;
+
+import static graphql.Scalars.GraphQLString;
+import static graphql.Scalars.GraphQLBoolean;
+
+// Simple required argument
+GraphQLArgument limitArg = GraphQLArgument.newArgument()
+        .name("limit")
+        .type(GraphQLNonNull.nonNull(graphql.Scalars.GraphQLInt))
+        .build();
+
+// Argument with a programmatic default value
+GraphQLArgument activeArg = GraphQLArgument.newArgument()
+        .name("active")
+        .type(GraphQLBoolean)
+        .defaultValueProgrammatic(true)
+        .build();
+
+// Argument with a literal AST default
+GraphQLArgument searchArg = GraphQLArgument.newArgument()
+        .name("query")
+        .type(GraphQLString)
+        .defaultValueLiteral(StringValue.newStringValue("").build())
+        .build();
+```
+
+<Note>
+The legacy `.defaultValue(Object)` setter is still present but deprecated. Prefer `.defaultValueProgrammatic(Object)` for Java objects or `.defaultValueLiteral(Value)` for AST values.
+</Note>
+
+## GraphQLObjectType
+
+Object types are composed from field definitions. The builder also accepts interface declarations via `.withInterface(...)`.
+
+```java
+import graphql.schema.GraphQLObjectType;
+import graphql.schema.GraphQLList;
+
+GraphQLObjectType authorType = GraphQLObjectType.newObject()
+        .name("Author")
+        .description("A person who writes books")
+        .field(GraphQLFieldDefinition.newFieldDefinition()
+                .name("id")
+                .type(GraphQLNonNull.nonNull(GraphQLID))
+                .build())
+        .field(GraphQLFieldDefinition.newFieldDefinition()
+                .name("name")
+                .type(GraphQLNonNull.nonNull(GraphQLString))
+                .build())
+        .build();
+```
+
+Fields can also be added inline using a lambda to avoid local variables:
+
+```java
+GraphQLObjectType bookType = GraphQLObjectType.newObject()
+        .name("Book")
+        .field(f -> f.name("id").type(GraphQLNonNull.nonNull(GraphQLID)))
+        .field(f -> f.name("title").type(GraphQLNonNull.nonNull(GraphQLString)))
+        .field(f -> f
+                .name("author")
+                .type(GraphQLNonNull.nonNull(authorType)))
+        .field(f -> f
+                .name("tags")
+                .type(GraphQLList.list(GraphQLString)))
+        .build();
+```
+
+## GraphQLInterfaceType
+
+Interface types share the same field-builder API as object types. A `TypeResolver` must be registered in the `GraphQLCodeRegistry` (see below).
+
+```java
+import graphql.schema.GraphQLInterfaceType;
+
+GraphQLInterfaceType nodeInterface = GraphQLInterfaceType.newInterface()
+        .name("Node")
+        .description("An object with a globally unique ID")
+        .field(f -> f.name("id").type(GraphQLNonNull.nonNull(GraphQLID)))
+        .build();
+```
+
+Then declare that an object type implements the interface:
+
+```java
+GraphQLObjectType userType = GraphQLObjectType.newObject()
+        .name("User")
+        .withInterface(nodeInterface)
+        .field(f -> f.name("id").type(GraphQLNonNull.nonNull(GraphQLID)))
+        .field(f -> f.name("email").type(GraphQLNonNull.nonNull(GraphQLString)))
+        .build();
+```
+
+## GraphQLUnionType
+
+Unions group object types without requiring shared fields. They also need a `TypeResolver` in the code registry.
+
+```java
+import graphql.schema.GraphQLUnionType;
+
+GraphQLUnionType searchResultType = GraphQLUnionType.newUnionType()
+        .name("SearchResult")
+        .possibleType(userType)
+        .possibleType(bookType)
+        .build();
+```
+
+## TypeResolver and GraphQLCodeRegistry
+
+`DataFetcher` implementations and `TypeResolver`s are not stored on the type objects themselves — they live in a `GraphQLCodeRegistry`. This separation keeps the type graph pure and allows code to be swapped without rebuilding types.
+
+```java
+import graphql.schema.GraphQLCodeRegistry;
+import graphql.schema.TypeResolver;
+import graphql.schema.FieldCoordinates;
+import graphql.schema.DataFetcher;
+
+TypeResolver nodeTypeResolver = env -> {
+    Object obj = env.getObject();
+    if (obj instanceof User) {
+        return env.getSchema().getObjectType("User");
+    } else if (obj instanceof Book) {
+        return env.getSchema().getObjectType("Book");
+    }
+    return null;
+};
+
+DataFetcher<User> userFetcher = env -> {
+    String id = env.getArgument("id");
+    return userRepository.findById(id);
+};
+
+GraphQLCodeRegistry codeRegistry = GraphQLCodeRegistry.newCodeRegistry()
+        // Bind a data fetcher to Query.user
+        .dataFetcher(
+                FieldCoordinates.coordinates("Query", "user"),
+                userFetcher)
+        // Bind a type resolver to the Node interface
+        .typeResolver("Node", nodeTypeResolver)
+        // Bind a type resolver to the SearchResult union
+        .typeResolver("SearchResult", env -> {
+            if (env.getObject() instanceof User) {
+                return env.getSchema().getObjectType("User");
+            }
+            return env.getSchema().getObjectType("Book");
+        })
+        .build();
+```
+
+## GraphQLSchema
+
+Once all types and the code registry are ready, assemble the schema:
+
+```java
+import graphql.schema.GraphQLSchema;
+
+GraphQLObjectType queryType = GraphQLObjectType.newObject()
+        .name("Query")
+        .field(f -> f
+                .name("user")
+                .type(userType)
+                .argument(GraphQLArgument.newArgument()
+                        .name("id")
+                        .type(GraphQLNonNull.nonNull(GraphQLID))
+                        .build()))
+        .field(f -> f
+                .name("search")
+                .type(GraphQLList.list(GraphQLNonNull.nonNull(searchResultType)))
+                .argument(a -> a.name("term").type(GraphQLNonNull.nonNull(GraphQLString))))
+        .build();
+
+GraphQLSchema schema = GraphQLSchema.newSchema()
+        .query(queryType)
+        .codeRegistry(codeRegistry)
+        .additionalType(userType)   // needed because Node is the field return type, not User directly
+        .additionalType(bookType)
+        .build();
+```
+
+<Warning>
+If an object type implements an interface but is not directly referenced as a field return type anywhere in the schema, you **must** register it via `.additionalType(...)`. Without this the type will be absent from introspection and `TypeResolver` lookups will fail at runtime.
+</Warning>
+
+## Complete example
+
+The following self-contained example builds a small books-and-authors schema with a query root, an interface, a union, and a mutation.
+
+```java
+import graphql.Scalars;
+import graphql.schema.*;
+
+import static graphql.Scalars.*;
+import static graphql.schema.GraphQLArgument.newArgument;
+import static graphql.schema.GraphQLFieldDefinition.newFieldDefinition;
+import static graphql.schema.GraphQLNonNull.nonNull;
+import static graphql.schema.GraphQLObjectType.newObject;
+import static graphql.schema.GraphQLList.list;
+
+// --- Interface ---
+GraphQLInterfaceType nodeInterface = GraphQLInterfaceType.newInterface()
+        .name("Node")
+        .field(f -> f.name("id").type(nonNull(GraphQLID)))
+        .build();
+
+// --- Object types ---
+GraphQLObjectType authorType = newObject()
+        .name("Author")
+        .withInterface(nodeInterface)
+        .field(f -> f.name("id").type(nonNull(GraphQLID)))
+        .field(f -> f.name("name").type(nonNull(GraphQLString)))
+        .build();
+
+GraphQLObjectType bookType = newObject()
+        .name("Book")
+        .withInterface(nodeInterface)
+        .field(f -> f.name("id").type(nonNull(GraphQLID)))
+        .field(f -> f.name("title").type(nonNull(GraphQLString)))
+        .field(f -> f.name("author").type(nonNull(GraphQLTypeReference.typeRef("Author"))))
+        .build();
+
+// --- Union ---
+GraphQLUnionType searchResultType = GraphQLUnionType.newUnionType()
+        .name("SearchResult")
+        .possibleType(authorType)
+        .possibleType(bookType)
+        .build();
+
+// --- Query ---
+GraphQLObjectType queryType = newObject()
+        .name("Query")
+        .field(newFieldDefinition()
+                .name("node")
+                .type(nodeInterface)
+                .argument(newArgument().name("id").type(nonNull(GraphQLID)).build()))
+        .field(newFieldDefinition()
+                .name("books")
+                .type(list(nonNull(bookType))))
+        .field(newFieldDefinition()
+                .name("search")
+                .type(list(nonNull(searchResultType)))
+                .argument(newArgument().name("term").type(nonNull(GraphQLString)).build()))
+        .build();
+
+// --- Mutation ---
+GraphQLObjectType mutationType = newObject()
+        .name("Mutation")
+        .field(newFieldDefinition()
+                .name("addBook")
+                .type(nonNull(bookType))
+                .argument(newArgument().name("title").type(nonNull(GraphQLString)).build())
+                .argument(newArgument().name("authorId").type(nonNull(GraphQLID)).build()))
+        .build();
+
+// --- Code registry ---
+TypeResolver nodeResolver = env -> {
+    Object src = env.getObject();
+    if (src instanceof Author) return env.getSchema().getObjectType("Author");
+    if (src instanceof Book)   return env.getSchema().getObjectType("Book");
+    return null;
+};
+
+GraphQLCodeRegistry codeRegistry = GraphQLCodeRegistry.newCodeRegistry()
+        .dataFetcher(FieldCoordinates.coordinates("Query", "books"),
+                env -> bookRepository.findAll())
+        .dataFetcher(FieldCoordinates.coordinates("Query", "search"),
+                env -> searchService.search(env.getArgument("term")))
+        .dataFetcher(FieldCoordinates.coordinates("Mutation", "addBook"),
+                env -> bookRepository.create(
+                        env.getArgument("title"),
+                        env.getArgument("authorId")))
+        .typeResolver("Node", nodeResolver)
+        .typeResolver("SearchResult", nodeResolver)
+        .build();
+
+// --- Schema ---
+GraphQLSchema schema = GraphQLSchema.newSchema()
+        .query(queryType)
+        .mutation(mutationType)
+        .codeRegistry(codeRegistry)
+        .additionalType(authorType)
+        .additionalType(bookType)
+        .build();
+```
+
+<Note>
+`GraphQLTypeReference.typeRef("Author")` in `bookType` is resolved to the real `authorType` during `GraphQLSchema.build()`. This lets you break circular references between types.
+</Note>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="SDL-first approach" icon="file-text" href="/schema/sdl-first">
+    Define your schema in a `.graphqls` file and bind runtime behaviour with `RuntimeWiring`.
+  </Card>
+  <Card title="Custom scalars and enums" icon="puzzle" href="/schema/scalars-and-enums">
+    Implement `Coercing` for custom scalar types and map enum values with `EnumValuesProvider`.
+  </Card>
+</CardGroup>

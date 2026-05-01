@@ -1,0 +1,238 @@
+---
+title: "Data fetchers: resolving GraphQL fields in Java"
+description: "How DataFetcher<T> resolves fields in graphql-java: DataFetchingEnvironment, PropertyDataFetcher, DataFetcherResult, exception handling, and LightDataFetcher."
+---
+
+Every field in a GraphQL schema is resolved by a **data fetcher**. In graphql-java, the `DataFetcher<T>` interface is the central abstraction for this: it receives context about the current execution and returns a value (or a `CompletableFuture` of one). If you've used other GraphQL servers, you may know this concept as a resolver or field resolver.
+
+## The DataFetcher interface
+
+`DataFetcher<T>` is a single-method interface in the `graphql.schema` package:
+
+```java
+public interface DataFetcher<T> {
+    T get(DataFetchingEnvironment environment) throws Exception;
+}
+```
+
+The `throws Exception` declaration means you never need to wrap checked exceptions — graphql-java routes any thrown exception to the registered `DataFetcherExceptionHandler`.
+
+A minimal data fetcher looks like this:
+
+```java
+DataFetcher<String> greetingFetcher = environment -> "Hello, world!";
+```
+
+## The DataFetchingEnvironment
+
+When your fetcher's `get` method is called, graphql-java passes a `DataFetchingEnvironment` that carries everything you need to resolve the field. The most important methods are:
+
+| Method | Returns | Description |
+|---|---|---|
+| `getSource()` | `<T> T` | The parent object that contains this field. Null at the query root. |
+| `getArguments()` | `Map<String, Object>` | All arguments supplied to this field in the query. |
+| `getArgument(name)` | `<T> T` | A single named argument, or null if absent. |
+| `getArgumentOrDefault(name, default)` | `<T> T` | A single named argument with a fallback value. |
+| `getGraphQlContext()` | `GraphQLContext` | The shared mutable context for the whole operation. |
+| `getLocalContext()` | `<T> T` | Per-field context passed down from a parent `DataFetcherResult`. |
+| `getGraphQLSchema()` | `GraphQLSchema` | The full schema being executed against. |
+| `getField()` | `Field` | The AST node for the field currently being resolved. |
+| `getParentType()` | `GraphQLType` | The GraphQL type that contains this field. |
+| `getSelectionSet()` | `DataFetchingFieldSelectionSet` | The sub-fields selected beneath this field. |
+| `getDataLoader(name)` | `DataLoader<K, V>` | A named DataLoader from the registry. |
+
+### Reading source and arguments
+
+```java
+DataFetcher<User> userFetcher = environment -> {
+    // getSource() returns the parent object — here the root query object
+    String userId = environment.getArgument("id");
+    GraphQLContext ctx = environment.getGraphQlContext();
+    UserService service = ctx.get("userService");
+    return service.findById(userId);
+};
+```
+
+### Peeking ahead with getSelectionSet
+
+You can inspect which sub-fields the client requested before you hit the database, enabling efficient SQL projections or eager-loading decisions:
+
+```java
+DataFetcher<User> userFetcher = environment -> {
+    DataFetchingFieldSelectionSet selectionSet = environment.getSelectionSet();
+    boolean needsFriends = selectionSet.contains("friends");
+
+    String userId = environment.getArgument("id");
+    return userRepository.findById(userId, needsFriends);
+};
+```
+
+## PropertyDataFetcher — the default fetcher
+
+When you do not register an explicit fetcher for a field, graphql-java uses `PropertyDataFetcher`. It introspects the source object to find a value matching the field name, applying these strategies in order:
+
+1. If the source is `null`, return `null`.
+2. If the source is a `Map`, return `map.get(propertyName)`.
+3. Look for a public JavaBean getter `getPropertyName()` or `isPropertyName()` using `LambdaMetafactory` for speed.
+4. Look for a public Record accessor `propertyName()`.
+5. Fall back to reflection, optionally using `setAccessible`.
+6. Look for a public field named `propertyName`.
+7. Return `null` if nothing is found.
+
+You can also create a `PropertyDataFetcher` explicitly:
+
+<CodeGroup>
+
+```java By property name
+// Looks up "email" on the source object
+DataFetcher<String> emailFetcher = PropertyDataFetcher.fetching("email");
+```
+
+```java By method reference
+// Type-safe — uses a Java method reference
+DataFetcher<String> emailFetcher = PropertyDataFetcher.fetching(User::getEmail);
+```
+
+</CodeGroup>
+
+`PropertyDataFetcher` caches reflection results for performance. If you use a hot-reload tool during development, call `PropertyDataFetcher.clearReflectionCache()` to clear stale entries.
+
+## StaticDataFetcher for hardcoded values
+
+For fields that always return the same value, use `StaticDataFetcher`:
+
+```java
+DataFetcher<String> versionFetcher = new StaticDataFetcher("1.0.0");
+```
+
+## Registering data fetchers via RuntimeWiring
+
+Use `RuntimeWiring` to wire data fetchers to SDL-first schemas. Call `.type()` with a `TypeRuntimeWiring` builder that maps field names to fetchers:
+
+```java
+RuntimeWiring wiring = RuntimeWiring.newRuntimeWiring()
+    .type("Query", builder -> builder
+        .dataFetcher("user", environment -> {
+            String id = environment.getArgument("id");
+            return userService.findById(id);
+        })
+        .dataFetcher("users", environment -> userService.findAll())
+    )
+    .type("User", builder -> builder
+        .dataFetcher("email", PropertyDataFetcher.fetching(User::getEmail))
+    )
+    .build();
+```
+
+You can also set a **default data fetcher** for an entire type, which applies to every field that has no explicit fetcher registered:
+
+```java
+RuntimeWiring wiring = RuntimeWiring.newRuntimeWiring()
+    .type("User", builder -> builder
+        .defaultDataFetcher(new StaticDataFetcher(null))
+    )
+    .build();
+```
+
+### Using GraphQLCodeRegistry directly
+
+For code-first schemas, wire fetchers through `GraphQLCodeRegistry` using `FieldCoordinates`:
+
+```java
+GraphQLCodeRegistry registry = GraphQLCodeRegistry.newCodeRegistry()
+    .dataFetcher(
+        FieldCoordinates.coordinates("Query", "user"),
+        environment -> {
+            String id = environment.getArgument("id");
+            return userService.findById(id);
+        }
+    )
+    .build();
+
+GraphQLSchema schema = GraphQLSchema.newSchema()
+    .query(queryType)
+    .codeRegistry(registry)
+    .build();
+```
+
+## DataFetcherResult — returning data with errors
+
+A data fetcher can return a `DataFetcherResult<T>` to simultaneously deliver data and field-level errors, without throwing an exception. This is useful when you fetch from a downstream service that reports partial failures.
+
+```java
+DataFetcher<DataFetcherResult<User>> userFetcher = environment -> {
+    String id = environment.getArgument("id");
+    try {
+        User user = userService.findById(id);
+        return DataFetcherResult.<User>newResult()
+            .data(user)
+            .build();
+    } catch (PartialDataException ex) {
+        return DataFetcherResult.<User>newResult()
+            .data(ex.getPartialUser())
+            .error(GraphqlErrorBuilder.newError(environment)
+                .message("Could not load all fields for user %s", id)
+                .build())
+            .build();
+    }
+};
+```
+
+`DataFetcherResult` also supports a `localContext` object that is passed down to child field fetchers via `DataFetchingEnvironment.getLocalContext()`. This differs from the global `GraphQLContext` in that it is scoped to the field subtree.
+
+## DataFetcherExceptionHandler — centralized error handling
+
+By default, any exception thrown by a data fetcher is wrapped in an `ExceptionWhileDataFetching` error and added to the response. You can replace this behaviour by implementing `DataFetcherExceptionHandler` and supplying it to `GraphQL.Builder`:
+
+```java
+public class LoggingExceptionHandler implements DataFetcherExceptionHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(LoggingExceptionHandler.class);
+
+    @Override
+    public CompletableFuture<DataFetcherExceptionHandlerResult> handleException(
+            DataFetcherExceptionHandlerParameters params) {
+
+        Throwable exception = params.getException();
+        DataFetchingEnvironment env = params.getDataFetchingEnvironment();
+
+        log.error("Error fetching field '{}': {}", env.getField().getName(), exception.getMessage(), exception);
+
+        GraphQLError error = GraphqlErrorBuilder.newError(env)
+            .message("Internal server error")
+            .errorType(ErrorType.DataFetchingException)
+            .build();
+
+        return CompletableFuture.completedFuture(
+            DataFetcherExceptionHandlerResult.newResult(error).build()
+        );
+    }
+}
+
+// Register with the GraphQL engine
+GraphQL graphQL = GraphQL.newGraphQL(schema)
+    .defaultDataFetcherExceptionHandler(new LoggingExceptionHandler())
+    .build();
+```
+
+<Tip>
+`SimpleDataFetcherExceptionHandler` is the built-in implementation. Extend it and override `logException` to customise logging behaviour while keeping the default error-shaping logic.
+</Tip>
+
+## LightDataFetcher — performance-sensitive paths
+
+`LightDataFetcher<T>` extends `DataFetcher<T>` with an alternative `get` signature that accepts only the field definition, the source object, and a lazy `Supplier<DataFetchingEnvironment>`. This avoids materialising the full `DataFetchingEnvironment` object when it is not needed.
+
+```java
+public interface LightDataFetcher<T> extends TrivialDataFetcher<T> {
+    T get(GraphQLFieldDefinition fieldDefinition,
+          Object sourceObject,
+          Supplier<DataFetchingEnvironment> environmentSupplier) throws Exception;
+}
+```
+
+`PropertyDataFetcher` implements `LightDataFetcher` because it only needs the source object and field type — it never reads arguments or variables. Implement `LightDataFetcher` only when your fetcher genuinely does not need the full environment. Most application fetchers should implement `DataFetcher` directly.
+
+<Note>
+`LightDataFetcher` is most useful for high-throughput paths such as built-in scalar or property resolution. For fetchers that read arguments, context, or the selection set, implement `DataFetcher` instead.
+</Note>

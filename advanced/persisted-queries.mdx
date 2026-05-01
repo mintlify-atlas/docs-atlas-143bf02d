@@ -1,0 +1,203 @@
+---
+title: "Persisted queries and document caching in GraphQL Java"
+description: "Reduce parsing overhead and lock down accepted queries by caching pre-parsed documents with PreparsedDocumentProvider and Apollo Persisted Query support."
+---
+
+Every GraphQL request normally goes through three phases before any data fetches occur: parse the query string into an AST, validate the AST against the schema, and execute. For high-traffic APIs the parse and validate steps are pure CPU work that produces identical output for identical query text. Persisted queries let you skip those steps for requests you have already seen, dramatically reducing latency and CPU load. They also form the basis for query whitelisting: if you only accept known query IDs your API surface area shrinks to exactly the operations you intended to expose.
+
+## PreparsedDocumentProvider
+
+`PreparsedDocumentProvider` is a `@PublicSpi` interface with a single method:
+
+```java
+public interface PreparsedDocumentProvider {
+    CompletableFuture<PreparsedDocumentEntry> getDocumentAsync(
+            ExecutionInput executionInput,
+            Function<ExecutionInput, PreparsedDocumentEntry> parseAndValidateFunction);
+}
+```
+
+The `parseAndValidateFunction` callback does the actual parsing, validation, and instrumentation. You **must** call it whenever you have a cache miss — skipping it also skips all `Instrumentation` hooks for those phases.
+
+### PreparsedDocumentEntry
+
+A `PreparsedDocumentEntry` wraps the outcome of the parse-and-validate step:
+
+```java
+// Successful parse, no validation errors
+new PreparsedDocumentEntry(document);
+
+// Successful parse with validation errors attached
+new PreparsedDocumentEntry(document, validationErrors);
+
+// Failed parse — only errors, no document
+new PreparsedDocumentEntry(validationErrors);
+```
+
+Check `entry.hasErrors()` before caching: you typically want to cache only entries without errors.
+
+## Registering a provider
+
+Pass the provider to `GraphQL.Builder`:
+
+```java
+import graphql.GraphQL;
+import graphql.schema.GraphQLSchema;
+
+GraphQLSchema schema = buildSchema();
+
+GraphQL graphQL = GraphQL.newGraphQL(schema)
+        .preparsedDocumentProvider(myProvider)
+        .build();
+```
+
+## Building an in-memory cache
+
+The simplest production-ready implementation uses a `ConcurrentHashMap` keyed on the query string:
+
+```java
+import graphql.ExecutionInput;
+import graphql.execution.preparsed.PreparsedDocumentEntry;
+import graphql.execution.preparsed.PreparsedDocumentProvider;
+
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
+
+public class InMemoryQueryCache implements PreparsedDocumentProvider {
+
+    private final ConcurrentHashMap<String, PreparsedDocumentEntry> cache =
+            new ConcurrentHashMap<>();
+
+    @Override
+    public CompletableFuture<PreparsedDocumentEntry> getDocumentAsync(
+            ExecutionInput executionInput,
+            Function<ExecutionInput, PreparsedDocumentEntry> parseAndValidateFunction) {
+
+        // Use the raw query string as the cache key
+        String cacheKey = executionInput.getQuery();
+
+        PreparsedDocumentEntry entry = cache.computeIfAbsent(cacheKey, key -> {
+            PreparsedDocumentEntry result = parseAndValidateFunction.apply(executionInput);
+            // Only cache documents without errors so we don't suppress transient problems
+            return result;
+        });
+
+        return CompletableFuture.completedFuture(entry);
+    }
+}
+```
+
+Wire it in:
+
+```java
+GraphQL graphQL = GraphQL.newGraphQL(schema)
+        .preparsedDocumentProvider(new InMemoryQueryCache())
+        .build();
+```
+
+<Note>
+`ConcurrentHashMap.computeIfAbsent` is atomic, so two concurrent requests for the same query string will only trigger one parse. The `parseAndValidateFunction` may be called once and the result shared.
+</Note>
+
+## Automatic Persisted Queries (APQ)
+
+APQ is the Apollo protocol where clients send only a SHA-256 hash on the first request. If the server has a cache miss, the client retries with both the hash and the full query text. Subsequent requests use only the hash.
+
+GraphQL Java provides built-in APQ support through `ApolloPersistedQuerySupport` and `PersistedQuerySupport`.
+
+### PersistedQuerySupport
+
+`PersistedQuerySupport` is an abstract `PreparsedDocumentProvider` that handles the APQ lifecycle. It requires a `PersistedQueryCache` for storage. Subclasses implement `getPersistedQueryId(ExecutionInput)` to extract the query ID from wherever the client sends it.
+
+### ApolloPersistedQuerySupport
+
+`ApolloPersistedQuerySupport` implements `getPersistedQueryId` for the standard Apollo protocol, reading the `sha256Hash` from `executionInput.getExtensions().persistedQuery`:
+
+```java
+import graphql.GraphQL;
+import graphql.execution.preparsed.persisted.ApolloPersistedQuerySupport;
+import graphql.execution.preparsed.persisted.InMemoryPersistedQueryCache;
+
+InMemoryPersistedQueryCache cache = InMemoryPersistedQueryCache.newInMemoryPersistedQueryCache()
+        .addQuery("abc123hash", "{ user { id name } }")
+        .build();
+
+GraphQL graphQL = GraphQL.newGraphQL(schema)
+        .preparsedDocumentProvider(new ApolloPersistedQuerySupport(cache))
+        .build();
+```
+
+`InMemoryPersistedQueryCache` also accepts dynamically-registered queries via the builder. It validates the SHA-256 hash before storing new entries.
+
+### PersistedQueryCache interface
+
+Implement `PersistedQueryCache` to back APQ with Redis, Caffeine, or any external store:
+
+```java
+import graphql.ExecutionInput;
+import graphql.execution.preparsed.PreparsedDocumentEntry;
+import graphql.execution.preparsed.persisted.PersistedQueryCache;
+import graphql.execution.preparsed.persisted.PersistedQueryCacheMiss;
+import graphql.execution.preparsed.persisted.PersistedQueryNotFound;
+
+import java.util.concurrent.CompletableFuture;
+
+public class RedisPersistedQueryCache implements PersistedQueryCache {
+
+    private final RedisClient redis; // your Redis client
+
+    public RedisPersistedQueryCache(RedisClient redis) {
+        this.redis = redis;
+    }
+
+    @Override
+    public CompletableFuture<PreparsedDocumentEntry> getPersistedQueryDocumentAsync(
+            Object persistedQueryId,
+            ExecutionInput executionInput,
+            PersistedQueryCacheMiss onCacheMiss) throws PersistedQueryNotFound {
+
+        return redis.getAsync(persistedQueryId.toString())
+                .thenCompose(queryText -> {
+                    if (queryText != null) {
+                        // Cache hit: call onCacheMiss to parse and validate, then cache result
+                        PreparsedDocumentEntry entry = onCacheMiss.apply(queryText);
+                        return CompletableFuture.completedFuture(entry);
+                    }
+                    // The ID is completely unknown
+                    throw new PersistedQueryNotFound(persistedQueryId);
+                });
+    }
+}
+```
+
+### PERSISTED_QUERY_MARKER
+
+When a client sends only a hash and no query text, `ExecutionInput.getQuery()` must still be non-null. Use the sentinel value `PersistedQuerySupport.PERSISTED_QUERY_MARKER` to satisfy that invariant:
+
+```java
+import graphql.ExecutionInput;
+import graphql.execution.preparsed.persisted.PersistedQuerySupport;
+
+ExecutionInput input = ExecutionInput.newExecutionInput()
+        .query(PersistedQuerySupport.PERSISTED_QUERY_MARKER) // placeholder
+        .extensions(Map.of("persistedQuery", Map.of(
+                "version", 1,
+                "sha256Hash", "fcf31818e50ac3e818ca4bdbc433d6ab73176f0b9d5f9d5ad17e200cdab6fba4"
+        )))
+        .build();
+```
+
+<Accordion title="APQ request flow">
+1. Client sends `{ extensions: { persistedQuery: { version: 1, sha256Hash: "abc..." } } }` with no query text.
+2. `ApolloPersistedQuerySupport.getPersistedQueryId` extracts `"abc..."`.
+3. `PersistedQueryCache.getPersistedQueryDocumentAsync` is called.
+4. **Cache hit**: return the stored `PreparsedDocumentEntry` directly — no parsing.
+5. **Cache miss**: throw `PersistedQueryNotFound`. The client retries with the full query text.
+6. On retry, the cache calls `onCacheMiss.apply(queryText)` to parse and validate, then stores the result.
+7. Future requests with the same hash are served from cache.
+</Accordion>
+
+<Tip>
+For maximum performance, pair `ApolloPersistedQuerySupport` with a distributed cache (Redis, Memcached) so all server nodes share the same parsed document pool.
+</Tip>

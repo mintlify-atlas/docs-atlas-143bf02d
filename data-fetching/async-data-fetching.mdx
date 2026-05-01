@@ -1,0 +1,201 @@
+---
+title: "Async data fetching with CompletableFuture"
+description: "Use CompletableFuture<T> in graphql-java data fetchers to run I/O concurrently, keep threads unblocked, and handle errors in async resolver pipelines."
+---
+
+graphql-java is built around `CompletableFuture` from the ground up. Any `DataFetcher<T>` can return a `CompletableFuture<T>` instead of a plain value, and the engine will automatically wait for the future to complete before continuing execution. This lets you fetch data from remote services, databases, or caches concurrently without blocking threads.
+
+## Returning CompletableFuture from a DataFetcher
+
+Declare your fetcher with a return type of `CompletableFuture<T>`. The engine detects this automatically — no configuration needed.
+
+```java
+DataFetcher<CompletableFuture<User>> userFetcher = environment -> {
+    String id = environment.getArgument("id");
+    // Returns a CompletableFuture — execution continues asynchronously
+    return userRepository.findByIdAsync(id);
+};
+```
+
+When multiple sibling fields each return a `CompletableFuture`, graphql-java (using `AsyncExecutionStrategy`) dispatches them all before waiting, so they run in parallel:
+
+```graphql
+query {
+  user(id: "1") { name }        # fetched concurrently
+  product(id: "42") { title }   # fetched concurrently
+}
+```
+
+<Note>
+The default execution strategy for queries is `AsyncExecutionStrategy`. Mutations use `AsyncSerialExecutionStrategy`, which awaits each top-level field before starting the next one.
+</Note>
+
+## CompletableFuture.supplyAsync — offloading blocking work
+
+If your data source does not have an async API, wrap the blocking call in `CompletableFuture.supplyAsync` with a dedicated thread pool. Never block the calling thread inside a fetcher — doing so ties up the thread and defeats the purpose of async execution.
+
+```java
+// Prefer a named, bounded thread pool over the common ForkJoinPool for I/O
+ExecutorService ioPool = Executors.newFixedThreadPool(
+    Runtime.getRuntime().availableProcessors() * 2,
+    new ThreadFactory() {
+        private final AtomicInteger counter = new AtomicInteger();
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "graphql-io-" + counter.incrementAndGet());
+            t.setDaemon(true);
+            return t;
+        }
+    }
+);
+
+DataFetcher<CompletableFuture<List<Order>>> ordersFetcher = environment -> {
+    String customerId = environment.getArgument("customerId");
+    return CompletableFuture.supplyAsync(
+        () -> orderRepository.findByCustomer(customerId),
+        ioPool
+    );
+};
+```
+
+<Warning>
+Do not use `ForkJoinPool.commonPool()` for I/O-bound work in production. That pool is shared with Java's parallel streams and other framework code; blocking it causes thread starvation across the JVM. Pass your own `Executor` instead.
+</Warning>
+
+## Using AsyncDataFetcher as a wrapper
+
+`AsyncDataFetcher` is a convenience wrapper that takes any synchronous `DataFetcher<T>` and runs it on an `Executor`, returning a `CompletableFuture<T>`. This is useful when you want to make an existing synchronous fetcher async without rewriting it.
+
+```java
+import static graphql.schema.AsyncDataFetcher.async;
+
+// Wrap a synchronous fetcher to run it asynchronously
+DataFetcher<User> syncUserFetcher = env -> userRepository.findById(env.getArgument("id"));
+
+// Uses ForkJoinPool.commonPool() by default
+DataFetcher<CompletableFuture<User>> asyncFetcher = async(syncUserFetcher);
+
+// Or specify your own executor
+DataFetcher<CompletableFuture<User>> asyncFetcher = async(syncUserFetcher, ioPool);
+```
+
+Register the wrapped fetcher exactly like any other:
+
+```java
+RuntimeWiring wiring = RuntimeWiring.newRuntimeWiring()
+    .type("Query", builder -> builder
+        .dataFetcher("user", async(syncUserFetcher, ioPool))
+    )
+    .build();
+```
+
+## Chaining async operations
+
+Use `thenCompose` to chain dependent async operations without blocking. Avoid `thenApply` for steps that themselves return futures (that would produce nested `CompletableFuture<CompletableFuture<T>>`).
+
+```java
+DataFetcher<CompletableFuture<Invoice>> invoiceFetcher = environment -> {
+    String orderId = environment.getArgument("orderId");
+
+    return orderRepository.findByIdAsync(orderId)           // CompletableFuture<Order>
+        .thenCompose(order -> {
+            // Kick off invoice lookup using the resolved order
+            return invoiceRepository.findByOrderAsync(order.getInvoiceId());
+        });
+};
+```
+
+When you need the results of two independent futures before producing a final value, combine them with `thenCombine`:
+
+```java
+DataFetcher<CompletableFuture<ProductDetails>> detailsFetcher = environment -> {
+    String productId = environment.getArgument("id");
+
+    CompletableFuture<Product> productFuture =
+        productRepository.findByIdAsync(productId);
+    CompletableFuture<List<Review>> reviewsFuture =
+        reviewRepository.findByProductAsync(productId);
+
+    return productFuture.thenCombine(reviewsFuture,
+        (product, reviews) -> new ProductDetails(product, reviews)
+    );
+};
+```
+
+## Error handling in async data fetchers
+
+### Letting graphql-java handle exceptions
+
+Any exception that completes a `CompletableFuture` exceptionally is caught by the engine and routed to the registered `DataFetcherExceptionHandler`. You do not need to catch exceptions yourself:
+
+```java
+DataFetcher<CompletableFuture<User>> userFetcher = environment -> {
+    String id = environment.getArgument("id");
+    // If the future completes exceptionally, the exception handler is invoked
+    return userRepository.findByIdAsync(id);
+};
+```
+
+### Handling errors inline with exceptionally
+
+If you want to convert an exception into a partial result rather than a GraphQL error, use `exceptionally` or `handle`:
+
+```java
+DataFetcher<CompletableFuture<User>> userFetcher = environment -> {
+    String id = environment.getArgument("id");
+    return userRepository.findByIdAsync(id)
+        .exceptionally(ex -> {
+            // Log and return a safe default
+            log.warn("User {} not found, returning guest", id, ex);
+            return User.guest();
+        });
+};
+```
+
+### Returning DataFetcherResult from a CompletableFuture
+
+Combine async execution with `DataFetcherResult` to return data and field-level errors together:
+
+```java
+DataFetcher<CompletableFuture<DataFetcherResult<User>>> userFetcher = environment -> {
+    String id = environment.getArgument("id");
+    return userRepository.findByIdAsync(id)
+        .handle((user, ex) -> {
+            if (ex != null) {
+                return DataFetcherResult.<User>newResult()
+                    .data(null)
+                    .error(GraphqlErrorBuilder.newError(environment)
+                        .message("Could not load user %s: %s", id, ex.getMessage())
+                        .build())
+                    .build();
+            }
+            return DataFetcherResult.<User>newResult().data(user).build();
+        });
+};
+```
+
+## Thread management tips
+
+<Steps>
+  <Step title="Use a dedicated I/O thread pool">
+    Create a fixed or cached thread pool sized for your I/O concurrency requirements. Avoid the common `ForkJoinPool` for database or HTTP calls.
+  </Step>
+  <Step title="Pass the executor to AsyncDataFetcher or supplyAsync">
+    Always supply an explicit `Executor` so you control where work runs. This avoids interference with Java parallel streams or other consumers of the common pool.
+  </Step>
+  <Step title="Do not block inside CompletableFuture callbacks">
+    Callbacks like `thenApply`, `thenCompose`, and `handle` run on the thread that completed the future (or the calling thread if already done). If you need to do blocking work inside a callback, use `thenApplyAsync(fn, executor)` instead of `thenApply(fn)`.
+  </Step>
+  <Step title="Store the executor in GraphQLContext">
+    Put your shared executor into `GraphQLContext` at request time so every data fetcher can retrieve it without relying on static state:
+    ```java
+    ExecutionInput input = ExecutionInput.newExecutionInput(query)
+        .graphQLContext(ctx -> ctx.put("ioPool", ioPool))
+        .build();
+
+    // Inside a fetcher:
+    ExecutorService pool = environment.getGraphQlContext().get("ioPool");
+    return CompletableFuture.supplyAsync(() -> ..., pool);
+    ```
+  </Step>
+</Steps>

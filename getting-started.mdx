@@ -1,0 +1,196 @@
+---
+title: "Get started with GraphQL Java"
+description: "Build and execute your first GraphQL query in Java using SchemaParser, RuntimeWiring, and GraphQL.newGraphQL — with a complete copy-paste working example."
+---
+
+This guide walks you through the minimal code needed to run a GraphQL query with GraphQL Java. By the end you will have a working schema, a wired data fetcher, and a query result you can print to the console.
+
+Before you start, add `com.graphql-java:graphql-java` to your project. See the [installation guide](/installation) for Maven and Gradle coordinates.
+
+## What you will build
+
+A GraphQL schema with a single `hello` field on the `Query` type. Querying `{ hello }` returns `"world"`.
+
+```
+{ hello }  →  { "hello": "world" }
+```
+
+## Step-by-step
+
+<Steps>
+
+<Step title="Define your schema">
+
+Write a GraphQL schema string using the Schema Definition Language (SDL). This schema exposes a single `hello` field of type `String` on the root `Query` type.
+
+```java
+String schema = "type Query { hello: String }";
+```
+
+</Step>
+
+<Step title="Parse the schema into a type registry">
+
+`SchemaParser` reads an SDL string (or `File`, `Reader`, or `InputStream`) and produces a `TypeDefinitionRegistry` — an in-memory representation of all the type definitions in the schema.
+
+```java
+import graphql.schema.idl.SchemaParser;
+import graphql.schema.idl.TypeDefinitionRegistry;
+
+SchemaParser schemaParser = new SchemaParser();
+TypeDefinitionRegistry typeDefinitionRegistry = schemaParser.parse(schema);
+```
+
+</Step>
+
+<Step title="Build the runtime wiring">
+
+`RuntimeWiring` connects schema fields to Java code. Use `RuntimeWiring.newRuntimeWiring()` to start a builder, then call `.type()` to register data fetchers for a named type.
+
+The lambda receives a `TypeRuntimeWiring.Builder` and you call `.dataFetcher(fieldName, fetcher)` on it. Here `StaticDataFetcher` always returns the same value — convenient for examples and tests.
+
+```java
+import graphql.schema.StaticDataFetcher;
+import graphql.schema.idl.RuntimeWiring;
+
+RuntimeWiring runtimeWiring = RuntimeWiring.newRuntimeWiring()
+    .type("Query", builder ->
+        builder.dataFetcher("hello", new StaticDataFetcher("world")))
+    .build();
+```
+
+</Step>
+
+<Step title="Generate an executable schema">
+
+`SchemaGenerator.makeExecutableSchema()` combines the `TypeDefinitionRegistry` and `RuntimeWiring` into a `GraphQLSchema` that the engine can execute queries against.
+
+```java
+import graphql.schema.GraphQLSchema;
+import graphql.schema.idl.SchemaGenerator;
+
+SchemaGenerator schemaGenerator = new SchemaGenerator();
+GraphQLSchema graphQLSchema = schemaGenerator.makeExecutableSchema(
+    typeDefinitionRegistry,
+    runtimeWiring
+);
+```
+
+</Step>
+
+<Step title="Build a GraphQL instance and execute a query">
+
+`GraphQL.newGraphQL(schema).build()` creates the execution engine. Call `execute(queryString)` to run a query synchronously. The result implements `ExecutionResult`, which provides `getData()` for the response payload and `getErrors()` for any field-level errors.
+
+```java
+import graphql.GraphQL;
+import graphql.ExecutionResult;
+
+GraphQL graphQL = GraphQL.newGraphQL(graphQLSchema).build();
+ExecutionResult result = graphQL.execute("{ hello }");
+
+System.out.println(result.getData().toString());
+// Output: {hello=world}
+```
+
+</Step>
+
+</Steps>
+
+## Complete example
+
+Here is the full working program with all imports:
+
+```java HelloWorld.java
+import graphql.ExecutionResult;
+import graphql.GraphQL;
+import graphql.schema.GraphQLSchema;
+import graphql.schema.StaticDataFetcher;
+import graphql.schema.idl.RuntimeWiring;
+import graphql.schema.idl.SchemaGenerator;
+import graphql.schema.idl.SchemaParser;
+import graphql.schema.idl.TypeDefinitionRegistry;
+
+public class HelloWorld {
+
+    public static void main(String[] args) {
+        String schema = "type Query { hello: String }";
+
+        SchemaParser schemaParser = new SchemaParser();
+        TypeDefinitionRegistry typeDefinitionRegistry = schemaParser.parse(schema);
+
+        RuntimeWiring runtimeWiring = RuntimeWiring.newRuntimeWiring()
+            .type("Query", builder ->
+                builder.dataFetcher("hello", new StaticDataFetcher("world")))
+            .build();
+
+        SchemaGenerator schemaGenerator = new SchemaGenerator();
+        GraphQLSchema graphQLSchema = schemaGenerator.makeExecutableSchema(
+            typeDefinitionRegistry,
+            runtimeWiring
+        );
+
+        GraphQL graphQL = GraphQL.newGraphQL(graphQLSchema).build();
+        ExecutionResult result = graphQL.execute("{ hello }");
+
+        System.out.println(result.getData().toString());
+        // {hello=world}
+    }
+}
+```
+
+## Passing variables and operation names
+
+For queries with variables, use `ExecutionInput` instead of passing a raw query string. `ExecutionInput.newExecutionInput()` returns a builder:
+
+```java
+import graphql.ExecutionInput;
+
+ExecutionInput executionInput = ExecutionInput.newExecutionInput()
+    .query("query Greet($name: String) { greet(name: $name) }")
+    .operationName("Greet")
+    .variables(Map.of("name", "Alice"))
+    .build();
+
+ExecutionResult result = graphQL.execute(executionInput);
+```
+
+Or use the lambda form, which avoids constructing the builder yourself:
+
+```java
+ExecutionResult result = graphQL.execute(input ->
+    input.query("{ hello }")
+);
+```
+
+## Handling errors
+
+Field-level errors do not throw exceptions — they are collected in `ExecutionResult.getErrors()`. Always check for errors alongside the data:
+
+```java
+ExecutionResult result = graphQL.execute("{ hello }");
+
+if (!result.getErrors().isEmpty()) {
+    result.getErrors().forEach(error ->
+        System.err.println(error.getMessage()));
+}
+
+Map<String, Object> data = result.getData();
+```
+
+To serialize the result in the GraphQL specification format (with `"data"` and `"errors"` keys), call `result.toSpecification()`.
+
+<Tip>
+  The `GraphQL` object is cheap to build and can be re-created per request if needed, but building the schema is more expensive. Build `GraphQLSchema` once at startup and reuse it.
+</Tip>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Schema definition" icon="sitemap" href="/schema/schema-definition">
+    Learn how to write richer schemas with types, interfaces, and custom scalars.
+  </Card>
+  <Card title="Data fetchers" icon="database" href="/data-fetching/data-fetchers">
+    Connect fields to databases, REST APIs, or any data source.
+  </Card>
+</CardGroup>

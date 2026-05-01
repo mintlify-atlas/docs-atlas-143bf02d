@@ -1,0 +1,154 @@
+---
+title: "Configuring execution strategies for queries and mutations"
+description: "Understand how AsyncExecutionStrategy and AsyncSerialExecutionStrategy resolve fields, when each is the right choice, and how to plug in a custom strategy."
+keywords: ["ExecutionStrategy", "AsyncExecutionStrategy", "AsyncSerialExecutionStrategy", "parallel", "serial", "graphql-java execution"]
+---
+
+An `ExecutionStrategy` determines how graphql-java walks the fields in a selection set and resolves their values. The strategy controls the ordering and concurrency of field resolution: whether fields are fetched in parallel or one at a time, and how errors in one field affect others. graphql-java ships two production-ready strategies and a public SPI for writing your own.
+
+## What ExecutionStrategy does
+
+When the engine reaches an object type, it collects the selected fields and hands them to the active `ExecutionStrategy`. The strategy is responsible for:
+
+1. Iterating the fields in the selection set.
+2. Calling `fetchField` on each one (which invokes the associated `DataFetcher`).
+3. Completing each value (coercion for scalars, recursion for object types).
+4. Assembling the field map into an `ExecutionResult`.
+
+The strategy can decide when to start each field fetch — immediately in parallel, sequentially one-after-another, or any other policy.
+
+## AsyncExecutionStrategy — default for queries
+
+`AsyncExecutionStrategy` is the default strategy for query operations. It dispatches all field fetches concurrently using `CompletableFuture`, then waits for all of them to complete before assembling the result. Fields that return `CompletableFuture` from their data fetcher are naturally overlapped.
+
+```java
+// This is what the builder uses by default for queries
+ExecutionStrategy queryStrategy = new AsyncExecutionStrategy();
+```
+
+You can also supply a custom `DataFetcherExceptionHandler` to change how data-fetching exceptions are mapped to GraphQL errors:
+
+```java
+DataFetcherExceptionHandler handler = new MyDataFetcherExceptionHandler();
+ExecutionStrategy queryStrategy = new AsyncExecutionStrategy(handler);
+```
+
+**When to use it:** For all query operations. Parallel resolution maximises throughput when individual data fetchers call remote services or databases.
+
+## AsyncSerialExecutionStrategy — default for mutations
+
+`AsyncSerialExecutionStrategy` is the default strategy for mutation operations. It resolves fields one at a time in document order, waiting for each field to complete before starting the next. This matches the GraphQL specification requirement that mutation fields execute serially so that side effects are applied in a predictable order.
+
+```java
+// This is what the builder uses by default for mutations
+ExecutionStrategy mutationStrategy = new AsyncSerialExecutionStrategy();
+```
+
+Despite its name, it is still non-blocking. Each field fetch is a `CompletableFuture`, but the strategy sequences them with `thenCompose` rather than running them concurrently.
+
+**When to use it:** For all mutation operations. The default builder already wires this in, so you only need to set it explicitly if you are replacing the default exception handler.
+
+## Configuring strategies on the builder
+
+Use `GraphQL.Builder` to wire specific strategies for queries, mutations, and subscriptions independently:
+
+```java
+DataFetcherExceptionHandler exceptionHandler = new MyDataFetcherExceptionHandler();
+
+GraphQL graphQL = GraphQL.newGraphQL(schema)
+        .queryExecutionStrategy(new AsyncExecutionStrategy(exceptionHandler))
+        .mutationExecutionStrategy(new AsyncSerialExecutionStrategy(exceptionHandler))
+        .build();
+```
+
+<Note>
+If you set a custom query or mutation strategy, the `defaultDataFetcherExceptionHandler` setting on the builder is ignored for that strategy. Pass the exception handler directly to the strategy constructor instead.
+</Note>
+
+The three strategy slots and their defaults are:
+
+| Slot | Default | Builder method |
+|------|---------|----------------|
+| Query | `AsyncExecutionStrategy` | `queryExecutionStrategy(...)` |
+| Mutation | `AsyncSerialExecutionStrategy` | `mutationExecutionStrategy(...)` |
+| Subscription | `SubscriptionExecutionStrategy` | `subscriptionExecutionStrategy(...)` |
+
+## When to use which strategy
+
+| Situation | Recommended strategy |
+|-----------|---------------------|
+| Query with independent fields (typical case) | `AsyncExecutionStrategy` — parallel by default |
+| Query that must execute fields in order | `AsyncSerialExecutionStrategy` |
+| Mutation (any) | `AsyncSerialExecutionStrategy` — required by spec for top-level fields |
+| Subscription source | `SubscriptionExecutionStrategy` — see [Subscriptions](/execution/subscriptions) |
+
+<Tip>
+You rarely need to change the query strategy. The main reason to swap it is to plug in a custom `DataFetcherExceptionHandler` — and even that can be done via `GraphQL.Builder.defaultDataFetcherExceptionHandler(...)` without replacing the strategy at all.
+</Tip>
+
+## Writing a custom ExecutionStrategy
+
+`ExecutionStrategy` is a `@PublicSpi` abstract class. Override `execute` to implement your own dispatch policy:
+
+```java
+public class MyCustomExecutionStrategy extends ExecutionStrategy {
+
+    public MyCustomExecutionStrategy() {
+        super(new SimpleDataFetcherExceptionHandler());
+    }
+
+    public MyCustomExecutionStrategy(DataFetcherExceptionHandler exceptionHandler) {
+        super(exceptionHandler);
+    }
+
+    @Override
+    public CompletableFuture<ExecutionResult> execute(
+            ExecutionContext executionContext,
+            ExecutionStrategyParameters parameters) throws NonNullableFieldWasNullException {
+
+        MergedSelectionSet fields = parameters.getFields();
+        List<String> fieldNames = fields.getKeys();
+
+        // Build a combined future over all fields
+        Async.CombinedBuilder<FieldValueInfo> futures = Async.ofExpectedSize(fieldNames.size());
+
+        for (String fieldName : fieldNames) {
+            MergedField currentField = fields.getSubField(fieldName);
+            ResultPath fieldPath = parameters.getPath().segment(mkNameForPath(currentField));
+            ExecutionStrategyParameters newParameters = parameters.transform(currentField, fieldPath, parameters);
+
+            // resolveFieldWithInfo handles fetch + complete
+            Object fieldValueInfo = resolveFieldWithInfo(executionContext, newParameters);
+            futures.addObject(fieldValueInfo);
+        }
+
+        CompletableFuture<ExecutionResult> overallResult = new CompletableFuture<>();
+        futures.await().whenComplete(handleResults(executionContext, fieldNames, overallResult));
+        return overallResult;
+    }
+}
+```
+
+Then register it:
+
+```java
+GraphQL graphQL = GraphQL.newGraphQL(schema)
+        .queryExecutionStrategy(new MyCustomExecutionStrategy())
+        .build();
+```
+
+<Warning>
+`ExecutionStrategy` has a rich base-class API (`resolveFieldWithInfo`, `fetchField`, `completeField`, `handleResults`, and many more). Read the Javadoc carefully before overriding methods, as the base implementations handle instrumentation, DataLoader dispatch, `@defer`/`@stream` support, and error propagation.
+</Warning>
+
+## ExecutionStrategyParameters
+
+Both built-in strategies receive an `ExecutionStrategyParameters` instance that provides:
+
+- `getFields()` — the `MergedSelectionSet` of fields to resolve.
+- `getSource()` — the parent object value.
+- `getPath()` — the current result path (used for error location).
+- `getExecutionStepInfo()` — runtime type and argument information.
+- `getLocalContext()` — the local context object for this level.
+
+You do not construct `ExecutionStrategyParameters` yourself; the engine creates and passes them to `execute`.

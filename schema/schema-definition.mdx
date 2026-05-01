@@ -1,0 +1,211 @@
+---
+title: "GraphQL schema fundamentals in graphql-java"
+description: "Learn how GraphQLSchema ties together object, interface, union, enum, scalar, and input types with query, mutation, and subscription roots."
+keywords: ["graphql-java", "GraphQLSchema", "type system", "schema definition", "SDL"]
+---
+
+Every graphql-java application starts with a `GraphQLSchema` — the object that describes every type the engine can resolve and the three root operations it exposes. Before wiring up data fetchers or parsing queries, you need to understand what lives inside a schema and how the different type categories relate to one another.
+
+## What is GraphQLSchema?
+
+`GraphQLSchema` is the top-level container for the entire type system. It holds:
+
+- A mandatory **query** root object type.
+- Optional **mutation** and **subscription** root object types.
+- Every named type reachable from those roots (or explicitly added as an additional type).
+- A `GraphQLCodeRegistry` that maps type/field coordinates to `DataFetcher` implementations.
+
+You always build one through its fluent builder:
+
+```java
+GraphQLSchema schema = GraphQLSchema.newSchema()
+        .query(queryType)
+        .mutation(mutationType)   // optional
+        .subscription(subscriptionType) // optional
+        .build();
+```
+
+`build()` traverses the type graph, replaces any forward references (`GraphQLTypeReference`), and runs validation. It throws `InvalidSchemaException` if the schema is malformed.
+
+## The six type categories
+
+Every named type in a schema falls into one of six categories defined by the GraphQL specification.
+
+### Object types
+
+Object types are the most common type. Each one has a fixed set of fields, and each field has an output type and zero or more arguments.
+
+```graphql
+type Author {
+  id: ID!
+  name: String!
+  books: [Book!]!
+}
+```
+
+In graphql-java these are represented by `GraphQLObjectType`. See [code-first](/schema/code-first) for the full builder API.
+
+### Interface types
+
+Interfaces define a contract — a set of fields — that any implementing object type must include. They enable polymorphic fields.
+
+```graphql
+interface Node {
+  id: ID!
+}
+
+type User implements Node {
+  id: ID!
+  username: String!
+}
+
+type Post implements Node {
+  id: ID!
+  title: String!
+}
+```
+
+At runtime a `TypeResolver` determines which concrete `GraphQLObjectType` an interface value maps to.
+
+### Union types
+
+Unions group two or more unrelated object types under a single abstract type. Unlike interfaces, unions impose no shared field contract.
+
+```graphql
+union SearchResult = User | Post | Comment
+
+type Query {
+  search(term: String!): [SearchResult!]!
+}
+```
+
+Unions also require a `TypeResolver` at runtime.
+
+### Enum types
+
+Enum types restrict a value to a fixed set of named constants.
+
+```graphql
+enum Episode {
+  NEWHOPE
+  EMPIRE
+  JEDI
+}
+```
+
+graphql-java maps each enum value to a Java object (usually a `String` or a Java `enum` constant). See [scalars-and-enums](/schema/scalars-and-enums) for the builder API and `EnumValuesProvider`.
+
+### Scalar types
+
+Scalars are the leaf nodes of the type tree — types with no sub-fields. graphql-java ships five built-in scalars that match the specification: `String`, `Int`, `Float`, `Boolean`, and `ID`. You can define additional scalars by implementing the `Coercing` interface. See [scalars-and-enums](/schema/scalars-and-enums).
+
+### Input object types
+
+Input objects are used exclusively as argument or variable types — they cannot appear on the output side of a schema. They let you pass structured data into mutations and queries.
+
+```graphql
+input CreateBookInput {
+  title: String!
+  authorId: ID!
+  publishedYear: Int
+}
+
+type Mutation {
+  createBook(input: CreateBookInput!): Book!
+}
+```
+
+`GraphQLInputObjectType` mirrors `GraphQLObjectType` but its fields are `GraphQLInputObjectField` instances typed as `GraphQLInputType`.
+
+## Root operation types
+
+The schema exposes three named entry points. Only `query` is required.
+
+| Root | Purpose | Required |
+|------|---------|----------|
+| `query` | Read-only data fetching | Yes |
+| `mutation` | State-changing operations | No |
+| `subscription` | Long-lived event streams | No |
+
+By convention the root types are named `Query`, `Mutation`, and `Subscription`, but the SDL lets you rename them via a `schema { }` block:
+
+```graphql
+schema {
+  query: RootQuery
+  mutation: RootMutation
+}
+```
+
+In programmatic schemas you simply pass any `GraphQLObjectType` to the corresponding builder method — the name of the type is irrelevant.
+
+## A minimal end-to-end example
+
+The following SDL sketch shows all six type categories in a single schema:
+
+```graphql
+scalar Date
+
+enum Status {
+  DRAFT
+  PUBLISHED
+}
+
+interface Node {
+  id: ID!
+}
+
+type Author implements Node {
+  id: ID!
+  name: String!
+}
+
+type Book implements Node {
+  id: ID!
+  title: String!
+  author: Author!
+  publishedOn: Date
+  status: Status!
+}
+
+union SearchResult = Author | Book
+
+input BookFilter {
+  status: Status
+  authorId: ID
+}
+
+type Query {
+  node(id: ID!): Node
+  books(filter: BookFilter): [Book!]!
+  search(term: String!): [SearchResult!]!
+}
+
+type Mutation {
+  publishBook(id: ID!): Book!
+}
+```
+
+<Note>
+Types that implement an interface but are not directly referenced as field return types must be registered as **additional types** on the schema builder, otherwise they will not appear in introspection:
+
+```java
+GraphQLSchema.newSchema()
+    .query(queryType)
+    .additionalType(authorType)
+    .additionalType(bookType)
+    .build();
+```
+</Note>
+
+## Choosing a schema-building approach
+
+graphql-java supports two complementary approaches to constructing a `GraphQLSchema`:
+
+<CardGroup cols={2}>
+  <Card title="Code-first" icon="code" href="/schema/code-first">
+    Build the full type graph in Java using the fluent builder APIs on `GraphQLObjectType`, `GraphQLFieldDefinition`, `GraphQLArgument`, and friends. Best when your schema is derived from existing Java models.
+  </Card>
+  <Card title="SDL-first" icon="file-text" href="/schema/sdl-first">
+    Write a `.graphqls` file, parse it with `SchemaParser`, and bind runtime behaviour with `RuntimeWiring`. Best when the schema is the source of truth and you want designers and backend engineers to share it.
+  </Card>
+</CardGroup>

@@ -1,0 +1,243 @@
+---
+title: "Incremental delivery with @defer and @stream directives"
+description: "Use @defer and @stream to send an initial fast response and push remaining data asynchronously, reducing perceived latency for slow fields and long lists."
+keywords: ["@defer", "@stream", "incremental delivery", "IncrementalExecutionResult", "DelayedIncrementalPartialResult", "graphql-java"]
+---
+
+The `@defer` and `@stream` directives let a client ask the server to send an initial response immediately, then push the remaining data asynchronously. Instead of waiting for every field to resolve before sending anything, the server delivers the fast fields first and streams the slower ones afterward. graphql-java models this with `IncrementalExecutionResult`, which extends `ExecutionResult` and carries a reactive-streams `Publisher` of follow-up payloads.
+
+<Warning>
+Incremental delivery (`@defer` and `@stream`) is marked `@ExperimentalApi` in graphql-java. The API may change as the [GraphQL spec proposal](https://github.com/graphql/graphql-spec/pull/742) evolves.
+</Warning>
+
+## What @defer and @stream do
+
+| Directive | Applies to | Effect |
+|-----------|-----------|--------|
+| `@defer` | Fragments and inline fragments on object types | The fields inside the fragment are resolved and delivered after the initial response |
+| `@stream` | List fields | List items beyond `initialCount` are delivered one batch at a time after the initial response |
+
+Both directives accept an optional `label` argument used to identify the payload on the client.
+
+```graphql
+query SlowQuery {
+    person(id: "1") {
+        name                        # delivered in the initial response
+
+        # homeWorld is slow — defer it
+        ...HomeWorldFragment @defer(label: "homeWorld")
+
+        # films is a long list — stream items after the first
+        films @stream(initialCount: 1, label: "films") {
+            title
+        }
+    }
+}
+
+fragment HomeWorldFragment on Person {
+    homeWorld {
+        name
+    }
+}
+```
+
+## Schema setup
+
+No schema changes are needed. `@defer` and `@stream` are built-in directives provided by the graphql-java runtime. You do not add them to your SDL.
+
+The only requirement is that your data fetchers for deferred or streamed fields return their data (or a `CompletableFuture` of their data) in the usual way.
+
+## Executing a query with incremental directives
+
+Execute the query exactly as you would any other query:
+
+```java
+ExecutionInput executionInput = ExecutionInput.newExecutionInput()
+        .query(deferQuery)
+        .variables(Map.of("id", "1"))
+        .build();
+
+ExecutionResult result = graphQL.execute(executionInput);
+```
+
+If the query uses `@defer` or `@stream` and the engine processes them, the returned `ExecutionResult` is actually an `IncrementalExecutionResult`.
+
+## Checking for IncrementalExecutionResult
+
+Cast the result before accessing the incremental publisher:
+
+```java
+ExecutionResult result = graphQL.execute(executionInput);
+
+if (result instanceof IncrementalExecutionResult incrementalResult) {
+    // hasNext() == true means more data is coming
+    boolean moreDataComing = incrementalResult.hasNext();
+
+    // getIncremental() holds any payloads the engine resolved early
+    List<IncrementalPayload> earlyPayloads = incrementalResult.getIncremental();
+
+    // subscribe to receive the deferred/streamed payloads
+    Publisher<DelayedIncrementalPartialResult> publisher =
+            incrementalResult.getIncrementalItemPublisher();
+
+    consumeIncrementalStream(publisher);
+} else {
+    // No @defer or @stream directives were active — treat as a regular result
+    Map<String, Object> data = result.getData();
+}
+```
+
+### IncrementalExecutionResult API
+
+| Method | Returns | Description |
+|--------|---------|-------------|
+| `hasNext()` | `boolean` | `true` when incremental payloads are still pending |
+| `getIncremental()` | `List<IncrementalPayload>` | Payloads the engine resolved at the same time as the initial response (may be null) |
+| `getIncrementalItemPublisher()` | `Publisher<DelayedIncrementalPartialResult>` | Publisher of all subsequent incremental payloads |
+| `getData()` | `<T> T` | The initial (non-deferred) data, same as on a regular `ExecutionResult` |
+| `getErrors()` | `List<GraphQLError>` | Errors from the initial execution pass |
+
+## Consuming the incremental publisher
+
+Each item emitted by the publisher is a `DelayedIncrementalPartialResult` containing one or more `IncrementalPayload` objects.
+
+```java
+publisher.subscribe(new Subscriber<DelayedIncrementalPartialResult>() {
+    private Subscription subscription;
+
+    @Override
+    public void onSubscribe(Subscription s) {
+        this.subscription = s;
+        s.request(Long.MAX_VALUE);
+    }
+
+    @Override
+    public void onNext(DelayedIncrementalPartialResult partialResult) {
+        List<IncrementalPayload> payloads = partialResult.getIncremental();
+        boolean isLast = !partialResult.hasNext();
+
+        if (payloads != null) {
+            for (IncrementalPayload payload : payloads) {
+                if (payload instanceof DeferPayload deferPayload) {
+                    handleDeferPayload(deferPayload);
+                } else if (payload instanceof StreamPayload streamPayload) {
+                    handleStreamPayload(streamPayload);
+                }
+            }
+        }
+
+        if (isLast) {
+            log.info("Incremental delivery complete");
+        }
+    }
+
+    @Override public void onError(Throwable t) { log.error("Incremental error", t); }
+    @Override public void onComplete() { log.info("Publisher completed"); }
+});
+```
+
+### Using Project Reactor
+
+```java
+Flux.from(publisher)
+        .doOnNext(partialResult -> {
+            List<IncrementalPayload> payloads = partialResult.getIncremental();
+            if (payloads != null) {
+                payloads.forEach(p -> sendChunkToClient(p.toSpecification()));
+            }
+        })
+        .doOnComplete(() -> sendFinalChunkToClient())
+        .subscribe();
+```
+
+## DeferPayload
+
+`DeferPayload` represents the resolved data for a `@defer` fragment. Its structure mirrors a partial query result.
+
+```java
+void handleDeferPayload(DeferPayload payload) {
+    // The path of the deferred fragment's parent, e.g. ["person"]
+    List<Object> path = payload.getPath();
+
+    // The label from the @defer directive, if provided
+    String label = payload.getLabel(); // "homeWorld"
+
+    // The resolved data for the deferred fields
+    Map<String, Object> data = payload.getData();
+    // e.g. { "homeWorld": { "name": "Tatooine" } }
+
+    // Any field errors that occurred within the deferred fragment
+    List<GraphQLError> errors = payload.getErrors();
+
+    // Serialize and send to the client
+    Map<String, Object> spec = payload.toSpecification();
+    // { "path": ["person"], "label": "homeWorld", "data": { "homeWorld": { "name": "Tatooine" } } }
+}
+```
+
+## StreamPayload
+
+`StreamPayload` represents a batch of list items delivered by `@stream`. Rather than a single `data` map it carries a `items` list.
+
+```java
+void handleStreamPayload(StreamPayload payload) {
+    // The path up to the list element, e.g. ["person", "films", 1]
+    List<Object> path = payload.getPath();
+
+    // The label from the @stream directive, if provided
+    String label = payload.getLabel(); // "films"
+
+    // The batch of items
+    List<Map<String, Object>> items = payload.getItems();
+    // e.g. [{ "title": "The Empire Strikes Back" }]
+
+    List<GraphQLError> errors = payload.getErrors();
+
+    Map<String, Object> spec = payload.toSpecification();
+    // { "path": ["person", "films", 1], "label": "films", "items": [...] }
+}
+```
+
+## DelayedIncrementalPartialResult API
+
+| Method | Returns | Description |
+|--------|---------|-------------|
+| `getIncremental()` | `List<IncrementalPayload>` | The defer and/or stream payloads in this batch |
+| `hasNext()` | `boolean` | `false` on the last emission; signals the stream is complete |
+| `getExtensions()` | `Map<Object, Object>` | Optional extensions map |
+| `toSpecification()` | `Map<String, Object>` | Spec-compliant map for serialization |
+
+## Serializing incremental results for HTTP
+
+For multipart HTTP responses (the transport most clients expect for incremental delivery), serialize each payload using `toSpecification()` and format them as a `multipart/mixed` stream:
+
+```java
+// Initial response
+Map<String, Object> initialPart = new LinkedHashMap<>();
+initialPart.put("data", result.getData());
+if (!result.getErrors().isEmpty()) {
+    initialPart.put("errors", result.getErrors());
+}
+initialPart.put("hasNext", incrementalResult.hasNext());
+sendMultipartPart(response, initialPart);
+
+// Subsequent parts
+Flux.from(publisher).subscribe(partialResult -> {
+    Map<String, Object> part = partialResult.toSpecification();
+    sendMultipartPart(response, part);
+});
+```
+
+<Tip>
+The `toSpecification()` method on both `DelayedIncrementalPartialResult` and the individual payload types produces the exact JSON structure defined by the incremental delivery specification. Use it for serialization rather than building the map by hand.
+</Tip>
+
+## Limitations and spec compliance
+
+The graphql-java implementation tracks the [`@defer`/`@stream` spec proposal](https://github.com/graphql/graphql-spec/pull/742) at the state of graphql-js v17 alpha. Key points:
+
+- **`@defer` on fragments only** — you can place `@defer` on named fragments or inline fragments. It cannot be placed on individual fields.
+- **`@stream` on list fields only** — the `initialCount` argument controls how many items are included in the initial response.
+- **No label deduplication** — if the same label appears multiple times, each occurrence produces its own payload.
+- **Experimental API** — classes annotated `@ExperimentalApi` (including `IncrementalExecutionResult`, `DeferPayload`, `StreamPayload`, and `DelayedIncrementalPartialResult`) may have breaking changes in minor releases.
+- **No client-side cancellation of incremental payloads** — once deferred resolution starts, there is no mechanism to cancel individual deferred fragments.

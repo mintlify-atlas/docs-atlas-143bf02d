@@ -1,0 +1,312 @@
+---
+title: "Batch data loading with DataLoader in GraphQL Java"
+description: "Solve the N+1 query problem in graphql-java using DataLoader: create batch loaders, register them per request, and access them from your data fetchers."
+---
+
+When a GraphQL query returns a list of objects and each object has a nested field that requires a database call, you end up with one query to fetch the list plus one additional query per item in the list. This is the **N+1 problem**, and it is a common performance trap in GraphQL APIs. graphql-java integrates with the `java-dataloader` library to solve it by coalescing individual loads into a single batched call.
+
+## The N+1 problem
+
+Consider a schema where you can query a list of posts, each with an `author` field:
+
+```graphql
+type Query {
+  posts: [Post!]!
+}
+
+type Post {
+  id: ID!
+  title: String!
+  author: User!
+}
+
+type User {
+  id: ID!
+  name: String!
+}
+```
+
+A naive `author` fetcher calls the database individually for each post:
+
+```java
+// One database query per post — N+1 problem
+DataFetcher<User> authorFetcher = environment -> {
+    Post post = environment.getSource();
+    return userRepository.findById(post.getAuthorId()); // called once per post
+};
+```
+
+If a query returns 100 posts, this triggers 101 database calls. DataLoader fixes this by accumulating all the author IDs that are needed at a given query level and fetching them in a single batch.
+
+## What is DataLoader?
+
+`DataLoader<K, V>` is a batching and caching utility from the `com.graphql-java:java-dataloader` library (bundled with graphql-java). Each `DataFetcher` calls `dataLoader.load(key)`, which returns a `CompletableFuture<V>`. The DataLoader accumulates keys and, at the right moment, calls your `BatchLoader` once with all the collected keys. The results are then distributed back to the waiting futures.
+
+<Note>
+Create new `DataLoader` and `DataLoaderRegistry` instances for each request. DataLoaders are stateful (they hold per-request caches and queued keys), so reusing them across requests causes incorrect results.
+</Note>
+
+## BatchLoader and MappedBatchLoader
+
+### BatchLoader
+
+`BatchLoader<K, V>` receives a list of keys and must return a `CompletionStage<List<V>>` where the result list is **the same length and in the same order** as the input key list.
+
+```java
+BatchLoader<String, User> userBatchLoader = keys ->
+    CompletableFuture.supplyAsync(() -> {
+        // One database query for all IDs
+        List<User> users = userRepository.findAllById(keys);
+        // IMPORTANT: result list must be in the same order as `keys`
+        Map<String, User> userById = users.stream()
+            .collect(Collectors.toMap(User::getId, u -> u));
+        return keys.stream()
+            .map(userById::get)   // preserves key order; null for missing IDs
+            .collect(Collectors.toList());
+    });
+```
+
+<Warning>
+The list returned by `BatchLoader` must have exactly the same number of entries as the input key list, in the same order. If a key has no corresponding value, return `null` at that position. Returning a shorter list will cause futures to resolve incorrectly.
+</Warning>
+
+### MappedBatchLoader
+
+`MappedBatchLoader<K, V>` is an alternative that returns a `CompletionStage<Map<K, V>>` instead of a list. This is more natural when your data source returns a map or when some keys may be missing, because you do not have to guarantee ordering.
+
+```java
+MappedBatchLoader<String, User> userMappedBatchLoader = keys ->
+    CompletableFuture.supplyAsync(() ->
+        userRepository.findAllById(keys).stream()
+            .collect(Collectors.toMap(User::getId, u -> u))
+    );
+```
+
+Use `DataLoaderFactory.newMappedDataLoader` to create a `DataLoader` from a `MappedBatchLoader`:
+
+```java
+DataLoader<String, User> userDataLoader =
+    DataLoaderFactory.newMappedDataLoader(userMappedBatchLoader);
+```
+
+## Creating a DataLoaderRegistry
+
+`DataLoaderRegistry` holds all the `DataLoader` instances for a request, keyed by name. Create the registry and the loaders together, then attach the registry to `ExecutionInput`.
+
+```java
+// Create a DataLoader backed by the batch loader
+DataLoader<String, User> userDataLoader =
+    DataLoaderFactory.newDataLoader(userBatchLoader);
+
+// Register it under a name
+DataLoaderRegistry registry = new DataLoaderRegistry();
+registry.register("users", userDataLoader);
+```
+
+## Passing the registry to ExecutionInput
+
+Supply the registry when building `ExecutionInput`. graphql-java makes it available to every data fetcher in that execution through `DataFetchingEnvironment.getDataLoader(name)`.
+
+```java
+ExecutionInput executionInput = ExecutionInput.newExecutionInput()
+    .query(query)
+    .dataLoaderRegistry(registry)
+    .build();
+
+ExecutionResult result = graphQL.execute(executionInput);
+```
+
+## Using DataLoader in a DataFetcher
+
+Retrieve the loader by name and call `load(key)`. Return the resulting `CompletableFuture` directly — do not block on it.
+
+```java
+DataFetcher<CompletableFuture<User>> authorFetcher = environment -> {
+    Post post = environment.getSource();
+    DataLoader<String, User> loader = environment.getDataLoader("users");
+    // load() enqueues the key and returns a future that resolves after batching
+    return loader.load(post.getAuthorId());
+};
+```
+
+<Tip>
+Do not wrap `dataLoader.load()` in `CompletableFuture.supplyAsync()`. The DataLoader itself handles async dispatch. Wrapping it prevents graphql-java from knowing when the load call happens and can break the dispatch strategy.
+</Tip>
+
+## Complete example: User type with batch loading
+
+The following example wires together all the pieces: a schema, a batch loader, a registry, and data fetchers.
+
+<Steps>
+  <Step title="Define the schema">
+    ```graphql
+    type Query {
+      posts: [Post!]!
+    }
+
+    type Post {
+      id: ID!
+      title: String!
+      author: User!
+    }
+
+    type User {
+      id: ID!
+      name: String!
+      email: String!
+    }
+    ```
+  </Step>
+
+  <Step title="Create the batch loader">
+    ```java
+    BatchLoader<String, User> userBatchLoader = userIds ->
+        CompletableFuture.supplyAsync(() -> {
+            // Single database call for all accumulated user IDs
+            Map<String, User> userMap = userRepository.findAllById(userIds)
+                .stream()
+                .collect(Collectors.toMap(User::getId, u -> u));
+            // Return values in the same order as the input keys
+            return userIds.stream()
+                .map(id -> userMap.getOrDefault(id, null))
+                .collect(Collectors.toList());
+        });
+    ```
+  </Step>
+
+  <Step title="Wire the data fetchers">
+    ```java
+    RuntimeWiring wiring = RuntimeWiring.newRuntimeWiring()
+        .type("Query", builder -> builder
+            .dataFetcher("posts", env -> postRepository.findAll())
+        )
+        .type("Post", builder -> builder
+            .dataFetcher("author", environment -> {
+                Post post = environment.getSource();
+                DataLoader<String, User> loader = environment.getDataLoader("users");
+                return loader.load(post.getAuthorId());
+            })
+        )
+        .build();
+    ```
+  </Step>
+
+  <Step title="Build the registry and execute">
+    ```java
+    // Called once per request — never reuse across requests
+    private DataLoaderRegistry buildRegistry() {
+        DataLoader<String, User> userLoader =
+            DataLoaderFactory.newDataLoader(userBatchLoader);
+
+        DataLoaderRegistry registry = new DataLoaderRegistry();
+        registry.register("users", userLoader);
+        return registry;
+    }
+
+    // In your request handler:
+    ExecutionInput input = ExecutionInput.newExecutionInput()
+        .query(query)
+        .dataLoaderRegistry(buildRegistry())
+        .build();
+
+    ExecutionResult result = graphQL.execute(input);
+    ```
+  </Step>
+</Steps>
+
+With this setup, fetching 100 posts triggers one call to `postRepository.findAll()` and one call to the `userBatchLoader` with all 100 author IDs — two queries in total regardless of the list size.
+
+## How graphql-java dispatches loaders
+
+graphql-java uses `PerLevelDataLoaderDispatchStrategy` to decide when to dispatch accumulated DataLoader keys. The strategy tracks query execution level by level: once all fields at a given level have been fetched, it calls `dataLoaderRegistry.dispatchAll()` to flush any pending keys.
+
+This means:
+- All `load(key)` calls for fields at the same level in the query tree are batched together automatically.
+- You do not need to call `dispatch()` manually.
+- The strategy works with the default `AsyncExecutionStrategy`.
+
+<Note>
+The dispatch strategy is part of the internal execution machinery. You do not configure it directly. As long as you supply a `DataLoaderRegistry` on `ExecutionInput`, batching happens automatically.
+</Note>
+
+## Contextual batch loaders
+
+If your batch loader needs access to per-request state (such as a security token or a database connection), use `BatchLoaderWithContext` and supply a `BatchLoaderContextProvider`:
+
+```java
+BatchLoaderWithContext<String, User> contextualUserLoader =
+    (userIds, loaderEnv) -> {
+        // Retrieve the per-request context set via DataLoaderOptions
+        SecurityContext secCtx = loaderEnv.getContext();
+        return CompletableFuture.supplyAsync(() ->
+            userRepository.findAllById(userIds, secCtx.getTenantId())
+                .stream()
+                .collect(Collectors.toList())
+        );
+    };
+
+DataLoaderOptions options = DataLoaderOptions.newOptions()
+    .setBatchLoaderContextProvider(() -> currentSecurityContext())
+    .build();
+
+DataLoader<String, User> userLoader =
+    DataLoaderFactory.newDataLoader(contextualUserLoader, options);
+```
+
+You can also pass per-key context when calling `load`:
+
+```java
+DataFetcher<CompletableFuture<User>> authorFetcher = environment -> {
+    Post post = environment.getSource();
+    DataLoader<String, User> loader = environment.getDataLoader("users");
+    // The second argument is a per-key context object
+    return loader.load(post.getAuthorId(), post);
+};
+```
+
+Inside `BatchLoaderWithContext`, retrieve per-key contexts via `loaderEnv.getKeyContexts()`:
+
+```java
+BatchLoaderWithContext<String, User> loader = (ids, env) -> {
+    Map<Object, Object> keyContexts = env.getKeyContexts();
+    // keyContexts maps each key to the context object supplied in load(key, context)
+    ...
+};
+```
+
+## Caching across loaders
+
+By default, each `DataLoader` maintains a per-request in-memory cache keyed by the load key. Identical keys within the same request are deduplicated automatically.
+
+To use a shared cross-request cache (such as Redis), supply a `ValueCache` implementation via `DataLoaderOptions`:
+
+```java
+ValueCache<String, User> redisCache = new ValueCache<>() {
+    @Override
+    public CompletableFuture<User> get(String key) {
+        return redisClient.get("user:" + key);
+    }
+
+    @Override
+    public CompletableFuture<User> set(String key, User value) {
+        return redisClient.set("user:" + key, value);
+    }
+
+    @Override
+    public CompletableFuture<Void> delete(String key) {
+        return redisClient.delete("user:" + key);
+    }
+
+    @Override
+    public CompletableFuture<Void> clear() {
+        return redisClient.flushPattern("user:*");
+    }
+};
+
+DataLoaderOptions options = DataLoaderOptions.newOptions()
+    .setValueCache(redisCache)
+    .build();
+
+DataLoader<String, User> userLoader =
+    DataLoaderFactory.newDataLoader(userBatchLoader, options);
+```
